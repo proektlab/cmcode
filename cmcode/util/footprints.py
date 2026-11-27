@@ -1,10 +1,10 @@
 """Utilities for manipulating sets of cell footprints (A)"""
 from collections.abc import Sequence, Mapping, Callable, Generator
-from dataclasses import dataclass, replace, asdict
+from dataclasses import dataclass, asdict
 from functools import cache
 import logging
 import math
-from typing import Any, Literal, Union, Optional, overload, cast
+from typing import Any, Literal, Union, Optional, cast
 from typing_extensions import Self
 from warnings import warn
 
@@ -26,9 +26,9 @@ from caiman.source_extraction.cnmf.merging import get_ROIs_to_merge
 from cmcode import caiman_analysis as cma, cmcustom, caiman_params as cmp
 from cmcode.cmcustom import my_get_contours
 from cmcode.util import scaled
-from cmcode.util.image import make_merge, BorderSpec
+from cmcode.util.image import make_merge, BorderSpec, shift_image
 from cmcode.util.naming import make_sess_name
-from cmcode.util.types import MaybeSparse, ST
+from cmcode.util.types import MaybeSparse, ST, Real
 
 
 # type for nonrigid remapping
@@ -123,21 +123,6 @@ def binarize_footprints(A: MaybeSparse, method: Literal['nrg', 'max'] = 'nrg', t
         A_binarized[int(c), :] = comp_mask
 
     return A_binarized.tocsr().T
-
-
-def binarize_and_collapse_to_xy(A: MaybeSparse, n_planes: int, **binarize_kwargs) -> sparse.csc_matrix[np.bool_]:
-    """
-    Convert X/Y/Z ROIs to X/Y ROIs by binarizing each plane separately and taking the intersection.
-    """
-    xy_size = A.shape[0] // n_planes
-    xy_mask = sparse.csc_matrix((xy_size, A.shape[1]), dtype=bool)
-
-    for k_plane in range(n_planes):
-        plane_footprints = A[k_plane*xy_size:(k_plane+1)*xy_size, :]
-        plane_mask = binarize_footprints(plane_footprints, **binarize_kwargs)
-        xy_mask = xy_mask + plane_mask
-
-    return xy_mask
     
 
 def threshold_sparse_footprints_inplace(A: sparse.csc_matrix, method: Literal['nrg', 'max'], thr: float):
@@ -155,32 +140,108 @@ def threshold_sparse_footprints_inplace(A: sparse.csc_matrix, method: Literal['n
     A[remove_mask] = 0
 
 
-@overload
-def collapse_footprints_to_xy(A: MaybeSparse[ST], n_planes: int, binarize: Literal[False], **binarize_kwargs) -> sparse.csc_matrix[ST]:
-    ...
-
-@overload
-def collapse_footprints_to_xy(A: MaybeSparse, n_planes: int, binarize: Literal[True], **binarize_kwargs) -> sparse.csc_matrix[np.bool_]:
-    ...
-
-def collapse_footprints_to_xy(A: MaybeSparse, n_planes: int, binarize=False, **binarize_kwargs) -> sparse.csc_matrix:
-    """
-    Convert X/Y/Z ROIs to X/Y ROIs by summing over z.
-    If binarize is true, binarizes each plane separately, to avoid weird effects of 
-    components from different planes being jointly normalized.
-    """
-    if binarize:
-        return binarize_and_collapse_to_xy(A, n_planes, **binarize_kwargs)
-
-    # A = sparse.csc_array(A)
+def split_footprints(A: MaybeSparse[ST], n_planes: int) -> list[sparse.csc_matrix[ST]]:
     xy_size = A.shape[0] // n_planes
-    xy_footprints = sparse.csc_matrix((xy_size, A.shape[1]), dtype=A.dtype)
+    if n_planes * xy_size != A.shape[0]:
+        raise ValueError(f'A does not divide evenly into {n_planes} planes')
 
-    for k_plane in range(n_planes):
+    return [
+        sparse.csc_matrix(A[k_plane*xy_size:(k_plane+1)*xy_size, :])
+        for k_plane in range(n_planes)]
+
+
+def split_and_shift_footprints(
+    A: MaybeSparse[ST], dims: tuple[int, int], x_shifts: onp.Array1D[np.floating], y_shifts: onp.Array1D[np.floating], 
+    subpixel_shift=True) -> list[sparse.csc_matrix[ST]]:
+    """Split A into planes and apply given shifts to each plane, returning a list"""
+    shift_fn = shift_footprints if subpixel_shift else shift_footprints_rounded
+    if x_shifts.ndim != 1:
+        raise TypeError('x_shifts must be a vector of length n_planes')
+
+    n_planes = x_shifts.shape[0]
+    if y_shifts.shape != (n_planes,):
+        raise TypeError('y_shifts must be a vector of length n_planes')
+
+    xy_size = A.shape[0] // n_planes
+    if dims[0] * dims[1] != xy_size or xy_size * n_planes != A.shape[0]:
+        raise ValueError('Inconsistent dimensions passed')
+
+    shifted_planes: list[sparse.csc_matrix[ST]] = []
+    for k_plane, x_shift, y_shift in zip(range(n_planes), x_shifts, y_shifts):
         plane_footprints = A[k_plane*xy_size:(k_plane+1)*xy_size, :]
-        xy_footprints += plane_footprints
+        shifted_planes.append(shift_fn(plane_footprints, x_shift=x_shift, y_shift=y_shift, dims=dims))
+    
+    return shifted_planes
 
-    return sparse.csc_matrix(xy_footprints)
+
+def collapse_footprints_to_xy(
+    A: MaybeSparse[ST], dims: tuple[int, int], n_planes: int, method: Literal['sum', 'nrg'] = 'sum',
+    x_shifts: Optional[onp.Array1D[np.floating]] = None, y_shifts: Optional[onp.Array1D[np.floating]] = None,
+    subpixel_shift=True) -> sparse.csc_matrix[ST]:
+    """
+    Convert X/Y/Z ROIs to X/Y ROIs 
+    - method == "sum": just sum over z
+    - method == "nrg": take sqrt of sum of squares
+
+    If x_shifts and/or y_shifts are passed, footprints are shifted by the given pixel amounts before collapsing.
+    """
+    # split into plane footprints
+    if x_shifts is not None or y_shifts is not None:
+        if x_shifts is None:
+            x_shifts = np.zeros(n_planes)
+        
+        if y_shifts is None:
+            y_shifts = np.zeros(n_planes)
+        
+        footprints_per_plane = split_and_shift_footprints(
+            A, dims, x_shifts=x_shifts, y_shifts=y_shifts, subpixel_shift=subpixel_shift)
+    else:
+        footprints_per_plane = split_footprints(A, n_planes)
+
+    xy_footprints = sparse.csc_matrix((A.shape[0] // n_planes, A.shape[1]), dtype=A.dtype)
+    for plane_footprints in footprints_per_plane:
+        match method:
+            case "sum":
+                xy_footprints += plane_footprints
+            case "nrg":
+                xy_footprints += sparse.csc_matrix(plane_footprints).power(2)
+            case _:
+                raise ValueError(f'Unrecognized method {method}')
+
+    res_mat = sparse.csc_matrix(xy_footprints)
+    if method == "nrg":
+        res_mat = res_mat.sqrt()
+    
+    return res_mat
+
+
+def binarize_and_collapse_to_xy(
+    A: MaybeSparse, dims: tuple[int, int], n_planes: int, method: Literal['max', 'nrg'] = 'nrg', thr=0.9,
+    nonempty_filter: Optional[onp.Array1D[Union[np.bool_, np.integer]]] = None,
+    x_shifts: Optional[onp.Array1D[np.floating]] = None, y_shifts: Optional[onp.Array1D[np.floating]] = None,
+    subpixel_shift=True) -> sparse.csc_matrix[np.bool_]:
+    """
+    Convert X/Y/Z ROIs to X/Y ROIs by binarizing each plane separately and taking the intersection.
+    """
+    # split into plane footprints
+    if x_shifts is not None or y_shifts is not None:
+        if x_shifts is None:
+            x_shifts = np.zeros(n_planes)
+        
+        if y_shifts is None:
+            y_shifts = np.zeros(n_planes)
+        
+        footprints_per_plane = split_and_shift_footprints(
+            A, dims, x_shifts=x_shifts, y_shifts=y_shifts, subpixel_shift=subpixel_shift)
+    else:
+        footprints_per_plane = split_footprints(A, n_planes)
+
+    xy_mask = sparse.csc_matrix((A.shape[0] // n_planes, A.shape[1]), dtype=bool)
+    for plane_footprints in footprints_per_plane:
+        plane_mask = binarize_footprints(plane_footprints, method=method, thr=thr, nonempty_filter=nonempty_filter)
+        xy_mask = xy_mask + plane_mask
+
+    return xy_mask
 
 
 def get_bboxes(
@@ -307,6 +368,54 @@ def smooth_footprints(
     return A_smoothed.tocsr().T
     
 
+def shift_footprints(A: MaybeSparse[ST], x_shift: Real, y_shift: Real, dims: tuple[int, int]) -> sparse.csc_matrix[ST]:
+    """Rigidly shift footprints by X and Y"""
+    if x_shift == 0 and y_shift == 0:
+        return sparse.csc_matrix(A, copy=True)
+    
+    A2 = sparse.csc_matrix(A)
+    rois2_2d = (A2[:, [i]].toarray().reshape(dims, order='F') for i in range(A2.shape[1])) 
+    coo_data = np.array([], dtype=A.dtype)
+    rows = np.array([], dtype=np.int32)
+    cols = np.array([], dtype=np.int32)
+    # use iterator to avoid pulling whole array into memory at once
+    for i, roi2_2d in enumerate(rois2_2d):
+        shifted_roi_2d = shift_image(roi2_2d, x_shift=x_shift, y_shift=y_shift)
+        shifted_roi = np.ravel(shifted_roi_2d, order='F').astype(A.dtype)
+        roi_nonzero = np.flatnonzero(shifted_roi)
+        coo_data = np.concatenate((coo_data, shifted_roi[roi_nonzero]))
+        rows = np.concatenate((rows, roi_nonzero))
+        cols = np.concatenate((cols, np.repeat(i, len(roi_nonzero))))
+    
+    return sparse.csc_matrix(sparse.coo_matrix((coo_data, (rows, cols)), shape=A2.shape))
+
+def shift_footprints_rounded(A: MaybeSparse[ST], x_shift: Real, y_shift: Real, dims: tuple[int, int]) -> sparse.csc_matrix[ST]:
+    """Shift footprints through fancy indexing rather than shifting 2D components with interpolation in a loop"""
+    x_shift = round(x_shift) 
+    y_shift = round(y_shift)
+    if x_shift == 0 and y_shift == 0:
+        return sparse.csc_matrix(A, copy=True)
+
+    # compute linear shift in F order
+    linear_shift = y_shift + dims[0] * x_shift
+
+    # border to tell us which indices are valid after shifting (mask out opposite side)
+    border_shifted = BorderSpec().shifted(-x_shift, -y_shift)
+    ind_map_to_is_valid = border_shifted.flatmask(dims, order='F')
+
+    # create new indices and data
+    if isinstance(A, np.ndarray):
+        A = sparse.csc_matrix(A)
+
+    ind_is_valid = ind_map_to_is_valid[A.indices]
+    new_data = A.data[ind_is_valid]
+    new_indices = A.indices[ind_is_valid] + linear_shift
+    new_indptr = np.zeros_like(A.indptr)
+    new_indptr[1:] = np.cumsum(np.histogram(np.flatnonzero(ind_is_valid), A.indptr)[0])
+
+    return sparse.csc_matrix((new_data, new_indices, new_indptr), shape=A.shape)
+
+
 def map_footprints(A: MaybeSparse, xy_remap: RemapOrNull) -> sparse.csc_matrix[np.float32]:
     """Use x/y remap derived from align_templates to map a set of footprints"""
     x_remap, y_remap = xy_remap
@@ -323,7 +432,7 @@ def map_footprints(A: MaybeSparse, xy_remap: RemapOrNull) -> sparse.csc_matrix[n
     cols = np.array([], dtype=np.int32)
     # use iterator to avoid pulling whole array into memory at once
     for i, roi2_2d in enumerate(rois2_2d):
-        remapped_roi_2d = np.empty(x_remap.shape, dtype=np.float32)
+        remapped_roi_2d = np.empty(dims, dtype=np.float32)
         cv2.remap(roi2_2d.astype(np.float32), x_remap, y_remap, cv2.INTER_NEAREST, dst=remapped_roi_2d)
         remapped_roi = np.ravel(remapped_roi_2d, order='F')
         roi_nonzero = np.flatnonzero(remapped_roi)
@@ -415,37 +524,6 @@ def plot_masks(masks: onp.Array2D[np.integer], background: Optional[onp.Array2D[
     return fig
 
 
-def extract_roi_thumbnails(
-    A: MaybeSparse[np.floating], roi_ids: Sequence[int], proj: onp.Array2D[np.floating], box_size=25,
-    edge_fill_value=0.) -> onp.Array3D[np.floating]:
-    """Make a stack of thumbnail images from the given projection around the given ROIs"""
-    dims = proj.shape
-    coms: onp.Array2D[np.floating] = rois.com(A[:, roi_ids], *dims)
-    thumbnails = np.full((len(roi_ids), box_size, box_size), edge_fill_value, dtype=proj.dtype)
-
-    for com, dest in zip(coms, thumbnails):
-        com_y = float(com[0])
-        com_x = float(com[1])
-
-        # get data for image, filling with zeros if necessary
-        top = round(com_y - box_size / 2)
-        bottom = top + box_size
-        left = round(com_x - box_size / 2)
-        right = left + box_size
-        nclip_top = max(0, -top)
-        nclip_bottom = max(0, bottom - dims[0])
-        nclip_left = max(0, -left)
-        nclip_right = max(0, right - dims[1])
-        data = proj[top+nclip_top:bottom-nclip_bottom, left+nclip_left:right-nclip_right]
-        dest[nclip_top:box_size-nclip_bottom, nclip_left:box_size-nclip_right] = data
-
-    return thumbnails
-
-def extract_roi_thumbnail(
-    A: MaybeSparse[np.floating], roi_id: int, proj: onp.Array2D[np.floating], box_size=25) -> onp.Array2D[np.floating]:
-    return extract_roi_thumbnails(A, [roi_id], proj, box_size=box_size)[0]
-
-
 ## ----------------- footprint interpolation ------------------ ##
 
 @dataclass
@@ -491,37 +569,37 @@ class FootprintsPerPlane:
 
     @classmethod
     def load_from_session(
-        cls, mouse_id: Union[int, str], sess_id: Union[int, str], tag: Optional[str], session_z_offset_um: float,
-        rec_type='learning_ppc', session_cell_ids: Optional[np.ndarray] = None, uuid: Optional[str] = None) -> Self:
+        cls, mouse_id: Union[int, str], sess_id: Union[int, str], tag: Optional[str] = None, rec_type='learning_ppc',
+        uuid: Optional[str] = None, session_cell_ids: Optional[np.ndarray] = None, session_z_offset_um=0.,
+        realigned_from_mcorr=False) -> Self:
         """Typical factory method for loading footprints from SessionAnalysis"""
 
         sessinfo = cma.load_latest(mouse_id, sess_id, rec_type=rec_type, tag=tag, quiet=True)
         if uuid is not None:
             sessinfo.select_cnmf_run(uuid, save=False)
 
-        if sessinfo.cnmf_fit is None:
-            raise RuntimeError('CNMF not run?')
-        est = sessinfo.cnmf_fit.estimates
-        if est.dims is None or est.A is None:
-            raise RuntimeError('No dims or A; CNMF not run?')
+        return cls.load_from_session_obj(
+            sessinfo, session_cell_ids=session_cell_ids, session_z_offset_um=session_z_offset_um,
+            realigned_from_mcorr=realigned_from_mcorr)
 
-        n_cells = est.A.shape[1]
-        if session_cell_ids is None:
-            session_cell_ids = np.arange(n_cells)
+    @classmethod
+    def load_from_session_obj(
+        cls, sessinfo: 'cma.SessionAnalysis', session_cell_ids: Optional[np.ndarray] = None, session_z_offset_um=0.,
+        realigned_from_mcorr=False) -> Self:
+        """To create directly from a SessionAnalysis object"""
 
-        footprints = normalize_footprints(sparse.csc_matrix(est.A[:, session_cell_ids]))
+        footprints = sessinfo.get_footprints(realigned_from_mcorr=realigned_from_mcorr, cell_indexer=session_cell_ids)
         n_cells = footprints.shape[1]
+
+        footprints = normalize_footprints(footprints)
 
         z_positions = sessinfo.get_relative_depths() + session_z_offset_um
         n_planes = z_positions.size
 
-        if isinstance(sess_id, int):
-            source_session = make_sess_name(sess_id, tag)
-        else:
-            source_session = sess_id
+        source_session = make_sess_name(sessinfo.sess_id, sessinfo.tag)
 
         self = cls(
-            dims=(int(est.dims[0]), int(est.dims[1]) // sessinfo.metadata['num_planes']),
+            dims=sessinfo.plane_size,
             data=footprints,
             z_positions=z_positions,
             n_pixels_per_plane=np.zeros((n_planes, n_cells), dtype=int),
@@ -642,13 +720,60 @@ class FootprintsPerPlane:
 
         elif remap_len_y == self.dims[0] and remap_len_x == self.dims[1] * self.n_planes:
             # planewise remapping
-            self.data = map_footprints(self.data, (xy_remap[0], xy_remap[1]))
+            # still map each plane individually, because we don't want footprints from one plane 
+            # to sneak into another
+            x_remaps = [
+                x_map_plane - k_plane * self.dims[1]
+                for k_plane, x_map_plane in enumerate(np.split(xy_remap[0], self.n_planes, axis=1))]
+            y_remaps = np.split(xy_remap[1], self.n_planes, axis=1)
+
+            self.data = sparse.vstack([
+                map_footprints(A, (x_map_plane, y_map_plane))
+                for A, x_map_plane, y_map_plane in zip(self.planes, x_remaps, y_remaps)
+            ], format="csc")
 
         self.space_of_session = to_sess
 
         # recompute nonemepty and bboxes relative to new space
         self.recalc_nonempty()
         self.recalc_bboxes()
+
+
+    def extract_roi_thumbnail(
+        self, roi_ind: int, plane_projections: Sequence[onp.Array2D[np.floating]], box_size=25,
+        edge_fill_value=0., expand_box_to_contain=True, padding=2, edge_behavior: Literal['shift', 'clip'] = 'clip',
+        weighted=True) -> onp.Array2D[np.floating]:
+        """
+        Make a thumbnail image from the given plane projections around the given ROI.
+        Thumbnails from all planes where each ROI is present are averaged.
+        Care should be taken that the projection is realigned from mcorr iff these footprints are.
+        expand_box_to_contain: whether to make the box larger to fully contain ROIs, if necessary.
+            If so, padding determines minimum padding from the ROI to the edge of the image.
+        """
+        # find bbox across planes
+        use_planes = self.nonempty[:, roi_ind]
+
+        bbox = BorderSpec.min(*[plane_bboxes[roi_ind] for (plane_bboxes, use_plane) in zip(self.bboxes, use_planes) if use_plane])
+        if expand_box_to_contain:
+            bbox, bbox_dest, size = bbox.enclosing_square(self.dims, min_size=box_size, edge_behavior=edge_behavior, padding=padding)
+        else:
+            bbox, bbox_dest = bbox.centered_square(self.dims, size=box_size, edge_behavior=edge_behavior)
+            size = box_size
+        
+        thumbnail = np.full((size, size), edge_fill_value, dtype=plane_projections[0].dtype)
+
+        proj_slices = bbox.slices(self.dims)
+        thumbnail_slices = bbox_dest.slices((size, size))
+        windowed_planes = [proj[proj_slices] for proj in plane_projections]
+
+        if weighted:
+            # weigh by number of pixels in each plane
+            weights = self.n_pixels_per_plane[use_planes, roi_ind]
+            thumbnail[thumbnail_slices] = np.average(windowed_planes, axis=0, weights=weights)
+        else:
+            thumbnail[thumbnail_slices] = np.mean(windowed_planes, axis=0)
+
+        return thumbnail
 
 
 def validate_all_mapped_to_same_session(footprints: Sequence[FootprintsPerPlane]):
@@ -970,115 +1095,3 @@ def augment_data_for_interpolation(footprints: np.ndarray, zs: Union[Sequence[fl
     zs_aug = np.concatenate([zs, ramp_z_below, ramp_z_above])
     footprints_aug = np.concatenate([footprints, ramp_footprints_below, ramp_footprints_above], axis=0)
     return footprints_aug, zs_aug
-
-
-# The below are obsolete (replaced by EstimatesExt.merge_components_crossplane),
-# but may still be useful for troubleshooting/visualizing merged components sometime
-
-def get_ROIs_to_merge_crossplane(A: MaybeSparse, C: np.ndarray, n_planes: int, planes_to_merge: tuple[int, ...], thr=0.7
-                                 ) -> tuple[list[np.ndarray], list[np.ndarray], list[sparse.csc_matrix]]:
-    """
-    Get components that can be merged between N planes of a single recording (does not work between recordings)
-    Outputs: list of arrays of merged component indices; list of arrays of corresponding plane numbers;
-             component X/Y masks from each plane
-    """
-    # Select components in the requested planes from A and flatten to 1 plane
-    if not isinstance(A, sparse.csc_matrix):
-        A = sparse.csc_matrix(A)
-
-    plane_pixels = A.shape[0] // n_planes
-    plane_per_comp = A.indices[A.indptr[:-1]] // plane_pixels
-    subset_inds = np.flatnonzero(np.isin(plane_per_comp, planes_to_merge))
-    plane_per_comp_subset = plane_per_comp[subset_inds]
-    A_subset = A[:, subset_inds]
-    
-    A_flat = sparse.csc_matrix((A_subset.data, A_subset.indices % plane_pixels, A_subset.indptr), shape=(plane_pixels, A_subset.shape[1]))
-
-    # Call merge_components to identify cells to merge from each plane
-    merged_ROIs = get_ROIs_to_merge(A_flat, C[subset_inds], thr=thr)[0]
-
-    # From the merged components, order by which plane they came from
-    roi_planes = [plane_per_comp_subset[rois] for rois in merged_ROIs]
-    to_remove: list[int] = []
-    for i, planes in enumerate(roi_planes):
-        if all(planes == planes[0]):
-            to_remove.append(i)
-            logging.warning(f'ROIs {merged_ROIs[i]} are all from the same plane; skipping')
-
-    merged_ROIs = [rois for i, rois in enumerate(merged_ROIs) if i not in to_remove]
-    roi_planes = [planes for i, planes in enumerate(roi_planes) if i not in to_remove]
-
-    merged_ROIs_absolute = [subset_inds[rois] for rois in merged_ROIs]
-
-    # build A matrices of merged components from each plane
-    As_merged: list[sparse.csc_matrix] = []
-    for k_plane in planes_to_merge:
-        A_merged = sparse.lil_matrix((A_flat.shape[0], len(merged_ROIs)), dtype=A_flat.dtype)
-
-        # this is not the best way to do it but just try it for now
-        for k_comp, (plane_rois, planes) in enumerate(zip(merged_ROIs, roi_planes)):
-            for roi, plane in zip(plane_rois, planes):
-                if plane == k_plane:
-                    A_merged[:, k_comp] += A_flat[:, roi]  # type: ignore
-
-        As_merged.append(sparse.csc_matrix(A_merged))
-
-    return merged_ROIs_absolute, roi_planes, As_merged
-
-
-def plot_ROIs_to_merge_crossplane(sessinfo: 'cma.SessionAnalysis', planes_to_merge: tuple[int, int],
-                                  merged_ROIs: list[np.ndarray], roi_planes: list[np.ndarray],
-                                  A0_merged: sparse.csc_matrix, A1_merged: sparse.csc_matrix, n_cols=1):
-    """Plot results from get_ROIs_to_merge_crossplane"""
-    projs_all = sessinfo.get_plane_projections({'type': 'mean', 'norm_medw': 25}, exclude_border=False)
-    projs = [projs_all[i] for i in planes_to_merge]
-
-    merge_projection = make_merge(projs[0], projs[1], 'g', 'm', clip_percentile=0.3)
-
-    # load df/f and original A
-    assert sessinfo.cnmf_fit is not None
-    dff = sessinfo.cnmf_fit.estimates.F_dff_denoised
-    if dff is None:
-        sessinfo.make_df_over_f()
-        dff = sessinfo.cnmf_fit.estimates.F_dff_denoised
-    assert dff is not None
-    assert (A_orig := sessinfo.cnmf_fit.estimates.A) is not None
-    A_orig = sparse.csc_array(A_orig)
-
-    # subset based on which components are in both planes
-    in_planes_inds = np.flatnonzero([all(np.isin(planes_to_merge, planes)) for planes in roi_planes])
-    A0_merged = A0_merged[:, in_planes_inds]
-    A1_merged = A1_merged[:, in_planes_inds]
-
-    with mplstyle.context('dark_background'):  # type: ignore
-        fig = plt.figure(figsize=(15, 8))
-        n_rows = math.ceil(A0_merged.shape[1] / n_cols)
-        axs = fig.subplot_mosaic([['image', [[f'dff{kc*n_rows + kr}' for kc in range(n_cols)] for kr in range(n_rows)]]])
-
-        axs['image'].imshow(merge_projection)
-        axs['image'].set_axis_off()
-
-        for k_plane, (plane, A, color) in enumerate(zip(planes_to_merge, (A0_merged, A1_merged), ('g', 'm'))):
-            # get merged ROI contour
-            coo = my_get_contours(A, projs[0].shape, thr=0.2, thr_method='max')
-            for i, (c, ind) in enumerate(zip(coo, in_planes_inds)):
-                this_rois = merged_ROIs[ind]
-                this_roi_planes = roi_planes[ind]
-                axs['image'].plot(*c['coordinates'].T, c=color)
-                if k_plane == 0:
-                    axs['image'].text(c['CoM'][1], c['CoM'][0], str(ind), color='k', clip_on=True)
-                
-                # Plot df/f on the right side
-                # do weighted average of dffs included
-                rois_thisplane = this_rois[this_roi_planes == plane]
-                roi_weights = A_orig[:, rois_thisplane].sum(axis=0)
-                roi_weights = roi_weights / roi_weights.sum()
-                dff_total = dff[rois_thisplane[0]] * roi_weights[0]
-                for roi, weight in zip(rois_thisplane[1:], roi_weights[1:]):
-                    dff_total += dff[roi] * weight
-                    
-                # plot with second plane being negative
-                axs[f'dff{i}'].plot(dff_total * (-1) ** k_plane, color=color)
-                axs[f'dff{i}'].set_title(f'component {ind}')
-    fig.tight_layout()
-    return fig

@@ -61,6 +61,8 @@ class IppClusterInfo:
     shared_profile_dir: Optional[str]
 
 
+DViewType = Union[None, DirectView, Pool, FuturesDviewAdapter]
+
 class ClusterInfo:
     """Information about a parallel (or single) processing environment"""
     def __init__(self, cluster_obj: Union[None, Client, Pool, FuturesDviewAdapter], ncores: int = 1, ipp_info: Optional[IppClusterInfo] = None):
@@ -77,7 +79,7 @@ class ClusterInfo:
             return self._ncores
     
     @property
-    def dview(self) -> Union[None, DirectView, Pool, FuturesDviewAdapter]:
+    def dview(self) -> DViewType:
         """Get dview including all current cores"""
         if isinstance(self._cluster_obj, Client):
             return self._cluster_obj[:]

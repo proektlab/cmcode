@@ -25,6 +25,7 @@ import holoviews as hv
 from mesmerize_core.algorithms._utils import Cluster, save_c_order_mmap_parallel, make_projection_parallel
 import numpy as np
 import optype.numpy as onp
+import pandas as pd
 import scipy.ndimage as ndi
 import suite2p
 from suite2p.registration import register as s2p_register, nonrigid, get_pc_metrics
@@ -224,11 +225,21 @@ class MCResult(paths.CustomPathMappable):
                     if 'border_asym' in info:
                         borders.append(info['border_asym'].item())
                     else:
-                        # compute from shifts
-                        if self.shifts_els is None:
-                            borders.append(compute_border_asym(self.shifts_rig[kplane]))
-                        else:
-                            borders.append(compute_border_asym(self.shifts_els[kplane]))
+                        # use strict borders computed from shifts
+                        borders.append(self.border_strict[kplane])
+        return borders
+
+    @cached_property
+    def border_strict(self) -> list[BorderSpec]:
+        """Border taking into account all shifts (even outliers, which are excluded by default for suite2p)"""
+        borders: list[BorderSpec] = []
+        shifts = self.shifts_els
+        if shifts is None:
+            shifts = self.shifts_rig
+        
+        for plane_shifts in shifts:
+            borders.append(compute_border_asym(plane_shifts))
+        
         return borders
 
 
@@ -276,6 +287,24 @@ class MCResult(paths.CustomPathMappable):
             'xpatch': patch_centers['x']
         }
         return hv.Dataset(data_dims, ['xpatch', 'ypatch', 'frame', 'dim', 'plane'], 'shift')
+
+
+    def get_min_rigid_shifts_to_align(self) -> pd.DataFrame:
+        """
+        Get planes x {Y, X} shifts to apply so that the median shift over space and time
+        from the original recording is the same for each plane
+        (i.e, we want to apply the least maximum shift on top of mcorr results)
+        """
+        shifts = self.shifts_els
+        if shifts is None:
+            shifts = self.shifts_rig
+
+        med_shifts = np.array([np.median(sh, axis=range(1, sh.ndim)) for sh in shifts])
+        shift_min = np.min(med_shifts, axis=0)
+        shift_max = np.max(med_shifts, axis=0)
+        med_shifts -= (shift_max + shift_min) / 2
+
+        return pd.DataFrame(med_shifts, columns=pd.Index(['y', 'x']))
 
 
     def get_plane_result(self, plane: int) -> PlaneMcorrResult:
@@ -429,10 +458,10 @@ def compute_border_asym(shifts: np.ndarray) -> BorderSpec:
     Given shifts array with dimension along the first axis, compute asymmetric border
     (max border on each side).
     """
-    max_top = max(0, np.max(shifts[0]))
-    max_bottom = max(0, -np.max(-shifts[0]))
-    max_left = max(0, np.max(shifts[1]))
-    max_right = max(0, -np.max(-shifts[1]))
+    max_top = max(0, np.max(-shifts[0]))
+    max_bottom = max(0, np.max(shifts[0]))
+    max_left = max(0, np.max(-shifts[1]))
+    max_right = max(0, np.max(shifts[1]))
     return BorderSpec(top=max_top, bottom=max_bottom, left=max_left, right=max_right)
 
 
@@ -692,8 +721,8 @@ def apply_mcorr_to_file_suite2p(
     # get blocks to use
     if result.shifts_els is None:
         blocks = None
-        yoff1 = None
-        xoff1 = None
+        yoff1: Optional[onp.Array2D[np.float32]] = None
+        xoff1: Optional[onp.Array2D[np.float32]]= None
     else:
         if reg_params is not None:
             blocks = get_suite2p_blocks_for_full_movie(
@@ -704,12 +733,12 @@ def apply_mcorr_to_file_suite2p(
             blocks = get_suite2p_blocks_from_centers(patch_centers)
 
         # convert shifts_els to offsets (deviations from rigid)
-        yoff1: onp.Array2D[np.floating] = result.shifts_els[0] - result.shifts_rig[0][:, np.newaxis]
-        xoff1: onp.Array2D[np.floating] = result.shifts_els[1] - result.shifts_rig[1][:, np.newaxis]
+        yoff1 = (result.shifts_els[0] - result.shifts_rig[0][:, np.newaxis]).astype(np.float32)
+        xoff1 = (result.shifts_els[1] - result.shifts_rig[1][:, np.newaxis]).astype(np.float32)
     
     s2p_register.shift_frames_and_write(
         f_raw, f_reg, yoff=result.shifts_rig[0], xoff=result.shifts_rig[1],
-        yoff1=yoff1.astype(np.float32), xoff1=xoff1.astype(np.float32), blocks=blocks)
+        yoff1=yoff1, xoff1=xoff1, blocks=blocks)
 
     return output_path
 

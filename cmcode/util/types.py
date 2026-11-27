@@ -38,18 +38,18 @@ class BadFitError(RuntimeError):
     pass
 
 
-# MaybeSparse type that can contain any number or boolean
-ST = TypeVar('ST', bound=Union[np.number, np.bool_])
+# unions like the types in numbers that work for type checking (only for built-in and numpy types)
+Integral = Union[int, np.integer]
+Real = Union[Integral, float, np.floating]
+
+# MaybeSparse type that can contain any real number or boolean
+ST = TypeVar('ST', bound=Union[np.integer, np.floating, np.bool_])
 MaybeSparse = Union[onp.Array2D[ST], sparse.csc_matrix[ST], sparse.csc_array[ST]]
 
 # we need moar dimensions
 Array4D = onp.Array[tuple[int, int, int, int], onp._array._SCT]
 Array5D = onp.Array[tuple[int, int, int, int, int], onp._array._SCT]
 
-
-# unions like the types in numbers that work for type checking (only for built-in and numpy types)
-Integral = Union[int, np.integer]
-Real = Union[Integral, float, np.floating]
 
 # helpers for mesmerize-core
 if TYPE_CHECKING:

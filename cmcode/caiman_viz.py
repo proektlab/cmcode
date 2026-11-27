@@ -2,6 +2,7 @@ from copy import deepcopy
 from functools import partial
 import logging
 import math
+import os
 import time
 from typing import Optional, Union, cast, Callable, Literal, Any, Sequence
 
@@ -47,9 +48,10 @@ import cmcode
 from cmcode import caiman_analysis as cma, alignment, mcorr
 from cmcode.cnmf_ext import CNMFExt, MetricInfo, clear_cnmf_cache
 from cmcode.cmcustom import my_get_contours, my_plot_contours, compute_matching_performance
-from cmcode.util.footprints import (FootprintsPerPlane, collapse_footprints_to_xy,
+from cmcode.util.footprints import (FootprintsPerPlane, binarize_and_collapse_to_xy,
                                     map_footprints, maxproj_per_cell, footprint_interpolator_per_cell)
 from cmcode.util.image import remap_image, shift_image_location, make_merge, BorderSpec, preprocess_proj_for_seed
+from cmcode.util.paths import get_processed_dir
 from cmcode.util.sbx_data import average_raw_frames, find_sess_sbx_files
 from cmcode.util.types import MaybeSparse, Array4D, Integral
 from cmcode.util.scaled import ScaledDataFrame
@@ -1064,20 +1066,31 @@ class patch_shift_mag_and_angle(Operation):
             )
     
 
-def make_els_shift_quiver_plot(mc_result: 'mcorr.MCResult'):
-    """Make plot that shows nonrigid shifts as arrows, with a slider for time"""
+def make_els_shift_quiver_plot(mc_result: 'mcorr.MCResult', scale=20, mean=False):
+    """Make plot that shows nonrigid shifts as arrows, with a slider for time if mean is false"""
     if (shifts_els_data := mc_result.shifts_els_hv) is None:
         raise RuntimeError('Must have nonrigid shifts to make quiver plot')
 
+    if mean:
+        # average shifts before taking angle
+        shifts_els_data = shifts_els_data.reduce(frame=np.mean)
+
     shifts_els_mag_and_angle = cast(hv.Dataset, patch_shift_mag_and_angle(shifts_els_data))  # type: ignore
-    def quiver(frame: int):
-        this_mag_and_angle = cast(hv.Dataset, shifts_els_mag_and_angle.select(frame=frame))
-        holomap_over_planes = this_mag_and_angle.reindex().to(
-            hv.VectorField, kdims=['xpatch', 'ypatch'], vdims=['shift_angle', 'shift_mag'],
-            group='Piecewise shifts').opts(invert_yaxis=True, data_aspect=1, responsive=True, tools=preferred_bokeh_tools)
+
+    def make_quiver_plot(data):
+        holomap_over_planes = data.reindex().to(hv.VectorField, 
+            kdims=['xpatch', 'ypatch'], vdims=['shift_angle', 'shift_mag'],
+            group='Piecewise shifts').opts(rescale_lengths=False, magnitude=hv.dim('shift_mag').norm() * scale,
+                invert_yaxis=True, data_aspect=1, responsive=True, tools=preferred_bokeh_tools)
         return holomap_over_planes.layout('plane').opts(sizing_mode='stretch_width')
 
-    return hv.DynamicMap(quiver, kdims=['frame']).redim.values(frame=shifts_els_mag_and_angle.data['frame'])
+    if mean:
+        return make_quiver_plot(shifts_els_mag_and_angle)
+    else:
+        def quiver(frame: int):
+            this_mag_and_angle = cast(hv.Dataset, shifts_els_mag_and_angle.select(frame=frame))
+            return make_quiver_plot(this_mag_and_angle)
+        return hv.DynamicMap(quiver, kdims=['frame']).redim.values(frame=shifts_els_mag_and_angle.data['frame'])
 
 
 def check_mcorr_nb(movie_orig: np.ndarray, movie_mcorr: np.ndarray, mc_result: 'mcorr.MCResult', show_quiver_plot=False):
@@ -1166,7 +1179,7 @@ def make_template_registration_gridplot(
         registration_info: Union[None, np.ndarray, Sequence[np.ndarray], ScaledDataFrame, Sequence[ScaledDataFrame]],
         tags: Union[None, Sequence[Optional[str]]] = None, rec_type='learning_ppc',
         projection_params: Optional[Union[str, dict]] = None, from_color='m', to_color='g',
-        planewise=False):
+        planewise=False, after_realigning_planes=True, plane: Union[None, int, Sequence[int]] = None, n_cols: Optional[int] = None):
     """
     Make a grid of Z-max or planewise merge images after registration between all pairs of given sessions.
     
@@ -1191,7 +1204,7 @@ def make_template_registration_gridplot(
     elif isinstance(registration_info, (ScaledDataFrame, type(None))):
         planewise = False
 
-    # validated registration_info
+    # validate registration_info
     if isinstance(registration_info, np.ndarray) or (
         isinstance(registration_info, Sequence) and isinstance(registration_info[0], np.ndarray)):
 
@@ -1220,20 +1233,39 @@ def make_template_registration_gridplot(
 
     # load all projections
     projections: list[list[np.ndarray]] = []
-    for sess_id, tag in zip(sess_ids, tags):
+    for i, (sess_id, tag) in enumerate(zip(sess_ids, tags)):
         sessinfo = cma.load_latest(mouse_id, sess_id, tag=tag, rec_type=rec_type)
-        if isinstance(registration_info, Sequence):
+        if isinstance(registration_info, Sequence) or plane is not None:
             # get projection for each plane
             if projection_params is None:
-                projections.append(sessinfo.get_plane_projections_used_for_seed(exclude_border=False))
+                plane_projections = sessinfo.get_plane_projections_used_for_seed(
+                    exclude_border=False, realigned_from_mcorr=after_realigning_planes)
             else:
-                projections.append(sessinfo.get_plane_projections(projection_params, exclude_border=False))
+                plane_projections = sessinfo.get_plane_projections(
+                    projection_params, exclude_border=False, realigned_from_mcorr=after_realigning_planes)
+                
+            if plane is None:
+                projections.append(plane_projections)
+            elif isinstance(plane, Sequence):
+                projections.append(plane_projections[plane[i]:plane[i]+1]) 
+            else:
+                projections.append(plane_projections[plane:plane+1])
         else:
-            projections.append([sessinfo.get_zmax_projection(projection_params, exclude_border=False)])
+            projections.append([sessinfo.get_zmax_projection(
+                projection_params, exclude_border=False, realigned_from_mcorr=after_realigning_planes)])
     
+    if plane is not None and isinstance(registration_info, Sequence) and not isinstance(plane, Sequence):
+        registration_info = registration_info[plane:plane+1]
+
     # make each plot
     with mplstyle.context('dark_background'):  # type: ignore
-        fig, axss = plt.subplots(len(sess_ids), len(sess_ids), sharex=True, sharey=True, squeeze=False)
+        n_sess = len(sess_ids)
+        if n_cols is None:
+            fig, axss = plt.subplots(n_sess, n_sess, sharex=True, sharey=True, squeeze=False)
+        else:
+            fig, axss = plt.subplots((n_sess**2-1)//n_cols+1, n_cols, sharex=True, sharey=True, squeeze=False)
+            axss = axss.ravel()[:n_sess**2].reshape((n_sess, n_sess))
+
         fig.suptitle(f'Mouse {mouse_id}, {rec_type}, {corrected_str}')
         for kFrom, (axs, from_proj) in enumerate(zip(axss, projections)):
             for kTo, (ax, to_proj) in enumerate(zip(axs, projections)):
@@ -1258,8 +1290,12 @@ def make_template_registration_gridplot(
                             return plane
                     
                     if isinstance(registration_info, Sequence):
-                        mapped_planes = [map_plane(plane, reg_info) for plane, reg_info in zip(from_proj, registration_info)]
-                        from_mapped = np.max(mapped_planes, axis=0)
+                        if isinstance(plane, Sequence):
+                            # use just the plane and remap for the plane we want to use
+                            from_mapped = map_plane(from_proj[0], registration_info[plane[kFrom]])
+                        else:
+                            mapped_planes = [map_plane(plane, reg_info) for plane, reg_info in zip(from_proj, registration_info)]
+                            from_mapped = np.max(mapped_planes, axis=0)
                     else:
                         from_mapped = map_plane(from_proj[0], registration_info)
                     
@@ -1361,8 +1397,8 @@ def my_check_register_ROIs(matched1: list[int],
     if xrange is not None:
         # filter to only use coordinates in the given plane(s)
         def is_in_plane(c, xr: slice):
-            xpos = c['CoM'][1]
-            return xpos >= xr.start and xpos < xr.stop
+            xpos_all = c['coordinates'][:, 0]
+            return np.any((xpos_all >= xr.start) & (xpos_all < xr.stop))
 
         b_keep_1 = [is_in_plane(c, xrange[0]) for c in contours1]
         b_keep_2 = [is_in_plane(c, xrange[1]) for c in contours2_orig]
@@ -1647,6 +1683,7 @@ def check_session_alignment(align_results: dict, first_session_to_view: Union[in
     matchings: pd.DataFrame = align_results['matchings']
     cell_subset_name: str = align_results['cell_subset_name']
     grouptag: str = align_results['grouptag']
+    after_realign: bool = align_results.get('after_realigning_planes', False)
 
     if background_params is None:
         background_params = {'type': 'mean'}
@@ -1670,6 +1707,7 @@ def check_session_alignment(align_results: dict, first_session_to_view: Union[in
     sess2_name = str(row2.at['sess_name'])
     sess2_id = int(row2.at['sess_id'])
     sess2_tag = str(row2.at['tag'])
+    sess2_uuid = str(row2.at['cnmf_uuid'])
 
     if other_session is None:
         ind1 = ind2 + 1
@@ -1682,17 +1720,35 @@ def check_session_alignment(align_results: dict, first_session_to_view: Union[in
     sess1_name = str(row1.at['sess_name'])
     sess1_id = cast(int, row1.at['sess_id'])
     sess1_tag = str(row1.at['tag'])
+    sess1_uuid = str(row1.at['cnmf_uuid'])
     
     # find mapping
+    xy_mapping = None
     if 'xy_remappings' in align_results and ind1 == ind2 + 1:
         xy_remappings: list[tuple[np.ndarray, np.ndarray]] = align_results['xy_remappings']
         xy_mapping = xy_remappings[ind2]
-    else:
+    elif 'xy_remap_file' in align_results:
+        # load directly from known file
+        xy_remap_file: str = align_results['xy_remap_file']
+        xy_remap_path = os.path.join(get_processed_dir(mouse_id, rec_type=rec_type), 'alignment', xy_remap_file)
+        try:
+            b_found, xy_mappings = alignment.load_remaps_allpairs(xy_remap_path, [sess2_name, sess1_name])
+        except FileNotFoundError as e:
+            logging.warning('Saved X/Y mappings file was not found; looking for other compatible mappings...')
+        else:
+            if not all(b_found):
+                logging.warning('Not all mappings found in saved X/Y mappings file, looking for other compatible mappings...')
+            else:
+                xy_mapping = tuple(xy_mappings[0, 0])
+
+
+    if xy_mapping is None:
         planewise = align_results.get('planewise', False)
         try:
             xy_mappings, _ = alignment.load_or_compute_remaps_for_sessions(
                 mouse_id, sess_ids=[sess2_id, sess1_id], rec_type=rec_type, tags=[sess2_tag, sess1_tag],
-                grouptag=grouptag, use_saved_mappings=True, planewise=planewise)
+                uuids=[sess2_uuid, sess1_uuid], grouptag=grouptag, use_saved_mappings=True, planewise=planewise,
+                after_realigning_planes=after_realign)
         except RuntimeError as e:
             if 'xy_remappings' in align_results:
                 raise NotImplementedError('Cannot compare non-consecutive results without saved full grid of mappings') from e
@@ -1753,20 +1809,14 @@ def check_session_alignment(align_results: dict, first_session_to_view: Union[in
     info1 = cma.load_latest(mouse_id, sessions.at[ind1, 'sess_id'], tag=sessions.at[ind1, 'tag'], rec_type=rec_type)
     info1.select_cnmf_run(sessions.at[ind1, 'cnmf_uuid'], quiet=True, save=False)
     plane_height, plane_width = info1.plane_size
-    num_planes = info1.metadata['num_planes']
-    background1 = info1.get_projection_for_seed(**background_params)[0]
-    assert info1.cnmf_fit is not None and info1.cnmf_fit.estimates.A is not None, 'CNMF should be done'
-    A1 = info1.cnmf_fit.estimates.A
-    if not isinstance(A1, np.ndarray):
-        A1 = sparse.csc_array(A1)
+    num_planes: int = info1.metadata['num_planes']
+    background1 = info1.get_projection_for_seed(realigned_from_mcorr=after_realign, **background_params)[0]
+    A1 = sparse.csc_array(info1.get_footprints(realigned_from_mcorr=after_realign))
 
     info2 = cma.load_latest(mouse_id, sessions.at[ind2, 'sess_id'], tag=sessions.at[ind2, 'tag'], rec_type=rec_type)
     info2.select_cnmf_run(sessions.at[ind2, 'cnmf_uuid'], quiet=True, save=False)
-    background2 = info2.get_projection_for_seed(**background_params)[0]
-    assert info2.cnmf_fit is not None and info2.cnmf_fit.estimates.A is not None, 'CNMF should be done'
-    A2_orig = info2.cnmf_fit.estimates.A
-    if not isinstance(A2_orig, np.ndarray):
-        A2_orig = sparse.csc_array(A2_orig)
+    background2 = info2.get_projection_for_seed(realigned_from_mcorr=after_realign, **background_params)[0]
+    A2_orig = sparse.csc_array(info2.get_footprints(realigned_from_mcorr=after_realign))
 
     xy_mapping_orig = xy_mapping
     if np.all(xy_mapping[0].shape == (plane_height, plane_width)):
@@ -1782,12 +1832,18 @@ def check_session_alignment(align_results: dict, first_session_to_view: Union[in
     # plane handling
     def make_xrange(kplane: Union[int, slice]) -> slice:
         if isinstance(kplane, int):
+            if kplane < 0: 
+                kplane = num_planes + kplane
             return slice(plane_width * kplane, plane_width * (kplane + 1))
         elif isinstance(kplane, slice):
             if kplane.step is not None and kplane.step != 1:
                 raise NotImplementedError('k_plane range with gaps not supported')
             start = kplane.start if kplane.start else 0
+            if start < 0:
+                start = num_planes + start
             stop = kplane.stop if kplane.stop else num_planes
+            if stop < 0:
+                stop = num_planes + stop
             return slice(plane_width * start, plane_width * stop)
         else:
             raise ValueError('Unsupported type for k_plane')
@@ -1815,9 +1871,9 @@ def check_session_alignment(align_results: dict, first_session_to_view: Union[in
         # (binarizing first to undo weird effects of jointly normalizing across planes)
         background1 = np.max(np.split(background1, num_planes, axis=1), axis=0)
         background2 = np.max(np.split(background2, num_planes, axis=1), axis=0)
-        A1 = collapse_footprints_to_xy(A1, num_planes, binarize=True)
-        A2 = collapse_footprints_to_xy(A2, num_planes, binarize=True)
-        A2_orig = collapse_footprints_to_xy(A2_orig, num_planes, binarize=True)
+        A1 = binarize_and_collapse_to_xy(A1, dims=(plane_height, plane_width), n_planes=num_planes)
+        A2 = binarize_and_collapse_to_xy(A2, dims=(plane_height, plane_width), n_planes=num_planes)
+        A2_orig = binarize_and_collapse_to_xy(A2_orig, dims=(plane_height, plane_width), n_planes=num_planes)
 
     # convert cells_to_highlight to session indices
     def get_highlight_sess_ids(matchings: pd.DataFrame) -> list[int]:
@@ -1848,261 +1904,6 @@ def check_session_alignment(align_results: dict, first_session_to_view: Union[in
         x_remap=xy_mapping[0], y_remap=xy_mapping[1], xrange=xrange,
         highlight1=highlight1, highlight2=highlight2, plot_labels=intersection_ids if plot_labels else False,
         switch_columns=True, **check_register_ROIs_kwargs)
-
-
-def plot_aligned_ROIs(align_results: dict, border_pix=5, map_to: Optional[Union[str, int]] = None,
-                      offset_file: Optional[str] = None, contour_thr: Optional[float] = None,
-                      contour_method: Literal['max', 'nrg'] = 'nrg', smoothing_sigma: Union[float, Sequence[float]] = 1.,
-                      cmap: BokehPalette = bokeh.palettes.inferno, contour_cmap: BokehPalette = bokeh.palettes.turbo,
-                      frac_accepted_threshold=0.5) -> pn.pane.Bokeh:
-    """
-    Make a plot to visualize 3D alignment results for each cell in the unified set.
-    The plot has sliders for cell and Z. For each slider combination,
-    the plot displays:
-        - (Left background): Max projection of all ROIs mapped to one of the sessions (see below)
-        - (Left contours): Overlaid mapped contours of each ROI footprint (labeled with session name)
-        - (Right): Interpolated probability map of each pixel being part of the cell at the given Z position
-            (to visualize what would be used to match a new session to that cell)
-    
-    Inputs:
-        - align_results: Tabularized multisession alignment results
-        - border_pix: How many buffer pixels to plot on each side from the max extent of any contour
-        - map_to: Session name or number to map all contours to. By default, if we have a
-           rigid offsets file, the session that is closest to the center of all used sessions
-           will be used. Otherwise, the first session will be used.
-        - offset_file: Can be set to override the offset_file saved in the multisession results (or
-            provide if this is missing). Can be a format string with one slot for the mouse ID.
-        - contour_thr, contour_method: Parameters for computing contours, see cmcustom.my_get_contours.
-        - smoothing_sigma: Sigma in pixels for smoothing binary masks to get probability map
-        - cmap: colormap for the max projection and probability maps
-        - contour_cmap: palette for coloring contours by session
-        - frac_accepted_threshold: Only use cells tha twere accepted in at list this fraction of sessions
-        - show_immediately: Whether to call "show" on the returned Bokeh Application
-    """
-    # Unpack align_results into typed variables
-    mouse_id: int = align_results['mouse_id']
-    rec_type: str = align_results['rec_type']
-    sessions: pd.DataFrame = align_results['sessions']
-    all_cells: pd.DataFrame = align_results['all_cells']
-
-    sess_ids: list[int] = list(sessions.loc[:, 'sess_id'])
-    tags: list[str] = list(sessions.loc[:, 'tag'])
-    sess_names: list[str] = list(sessions.loc[:, 'sess_name'])
-
-    # we read offset_file from align_results unless it was provided
-    if offset_file is None and not (offset_file := align_results.get('offset_file')):
-        raise RuntimeError('Z offsets required to make per-plane session mapping data')
-
-    # Step 1: Determine which session to map to (session name)
-    if isinstance(map_to, str):
-        if not any(np.equal(sess_names, map_to)):
-            raise ValueError('Given "map_to" session is not part of the multisession results')
-    elif isinstance(map_to, int):
-        if not any(matches := np.equal(sess_ids, map_to)):
-            raise ValueError('Given "map_to" session is not part of the multisession results')
-        # just take the first session name if there are multiple
-        map_to = str(sessions.iloc[np.flatnonzero(matches)[0]].at['sess_name'])
-    else:
-        if map_to is not None:
-            raise ValueError('Unsupported type for "map_to" session')
-
-        # Find session closest to the middle based on saved offsets
-        offsets_um = alignment.load_offsets_for_sessions(
-            mouse_id, sess_ids=sess_ids, rec_type=rec_type, tags=tags, filename_fmt=offset_file)
-
-        if 'x' not in offsets_um or 'y' not in offsets_um:
-            logging.info('Rigid offsets file does not have X/Y positions')
-            map_to = str(sessions.iloc[0].at['sess_name'])
-            logging.info(f'Defaulting to mapping to the first session ({map_to})')
-        else:
-            offsets_xy = offsets_um.loc[:, ['x', 'y']]
-            center = (offsets_xy.max() + offsets_xy.min()) / 2
-            from_center = (offsets_xy - center).distance()
-            map_to_id = from_center.idxmin()
-            map_to = str(sessions.loc[np.equal(sess_ids, map_to_id), 'sess_name'][0])
-
-    # Step 2: Make session mapping data and contours, plus some other info
-    mapping_data, raw_footprints = alignment.rebuild_session_mapping_data_and_footprints(align_results, offset_file)
-    assert len(raw_footprints) > 0, 'No sessions?'
-    dims = raw_footprints[0].dims
-
-    # Filter cells initially by fraction of accepting sessions
-    b_include = (all_cells.frac_sessions_accepting >= frac_accepted_threshold).to_numpy()
-
-    n_cells = all_cells.shape[0]
-    all_contours: list[dict[int, np.ndarray]] = [{} for _ in range(n_cells)]  # for each cell, maps from session indices to X/Y contours
-    raw_mapped_footprints: list[FootprintsPerPlane] = []
-
-    min_z, max_z = np.inf, -np.inf  # min, max Z location
-    plot_borders = [BorderSpec.maximal(dims) for _ in range(n_cells)]  # X/Y borders to use for plotting
-
-    for sess_ind, (data, fp) in enumerate(zip(mapping_data, raw_footprints)):
-        min_z = min(min_z, min(fp.z_positions))
-        max_z = max(max_z, max(fp.z_positions))
-
-        # map footprints to the target session
-        if map_to != data.sess_name:
-            fp.remap(data.xy_mappings_to_others, map_to)
-        raw_mapped_footprints.append(deepcopy(fp))
-
-        # compute the contours on each plane
-        contours = [
-            [c['coordinates'] for c in my_get_contours(A, fp.dims, thr=contour_thr, thr_method=contour_method)]
-            for A in fp.data]
-
-        # add contours to the dict for each union cell only if it is nonempty
-        for i_cell, (union_id, nonempty_planes) in enumerate(zip(data.matchings, fp.nonempty.T)):
-            if not b_include[union_id]:
-                continue
-
-            c = np.array([[np.nan, np.nan]])
-            for plane_contours, nonempty, plane_bboxes in zip(contours, nonempty_planes, fp.bboxes):
-                if nonempty:
-                    if plane_contours[i_cell].size > 0:
-                        c = np.concatenate([c, plane_contours[i_cell], np.array([[np.nan, np.nan]])], axis=0)   
-                    
-                    # update borders
-                    plot_borders[union_id] = BorderSpec.min(plot_borders[union_id], plane_bboxes[i_cell].decreased(border_pix))
-                    plot_borders[union_id] = plot_borders[union_id].enclosing_square(dims)  # make it square
-            all_contours[union_id][sess_ind] = c
-
-        # make probability/likelihood maps
-        fp.binarize()
-        fp.smooth(sigma=smoothing_sigma)
-    likelihood_footprints = raw_footprints
-
-    # filter out any empty cells (shouldn't really happen...)
-    b_include = np.logical_and(b_include, [border.is_center_nonempty(dims) for border in plot_borders])
-    valid_cell_ids = [int(ind) for ind in np.flatnonzero(b_include)]
-
-    min_raw_val = min(
-        min(
-            fps[:, nonempty].min() 
-            for fps, nonempty in zip(sess_fps.data, sess_fps.nonempty))
-        for sess_fps in raw_mapped_footprints)
-    
-    max_raw_val = max(
-        max(
-            fps[:, nonempty].max() 
-            for fps, nonempty in zip(sess_fps.data, sess_fps.nonempty))
-        for sess_fps in raw_mapped_footprints)
-
-    # make cached mappings from cell ID to arrays to plot
-    matchings = [data.matchings for data in mapping_data]
-    get_likelihood_interpolator = footprint_interpolator_per_cell(likelihood_footprints, matchings, plot_borders, cached=True)
-    get_maxproj = maxproj_per_cell(raw_mapped_footprints, matchings, plot_borders, cached=True)
-
-    # # Step 3: Make functions for DynamicMaps
-    # # declare common dimensions ahead of time
-    # cell_dimension = hv.Dimension(
-    #     ('cell_id', 'Union cell ID'), values=valid_cell_ids, 
-    #     range=(valid_cell_ids[0], valid_cell_ids[-1]), default=valid_cell_ids[0])
-    # z_dimension = hv.Dimension(
-    #     ('z', 'Z position'), unit='um', step=0.2, range=(min_z, max_z),
-    #     default=np.clip(np.round((min_z+max_z) / 2), min_z, max_z))
-    # intensity_dimension = hv.Dimension(('intensity', 'Max of raw masks'), range=(min_raw_val, max_raw_val))
-    # likelihood_dimension = hv.Dimension(('likelihood', 'Likelihood of cell being here'), range=(0., 1.))
-    # session_dimension = hv.Dimension(('sess', 'Session index'), range=(0, len(session_data) - 1), default=0)
-
-    # def max_proj(cell_id: int) -> hv.Overlay:
-    #     cell_contours = all_contours[cell_id]
-    #     yslice, xslice = plot_borders[cell_id].slices(dims)
-    #     maxproj = get_maxproj(cell_id)
-    #
-    #     imageplot = hv.Image(maxproj, vdims=intensity_dimension,
-    #                          bounds=(0, 0, maxproj.shape[1], maxproj.shape[0]), label='Projection'
-    #                          ).opts(cmap=cmap, invert_yaxis=True)
-    #
-    #     # overlay contours
-    #     contour_list = [{'x': cell_contours[ind][:, 0] - xslice.start if ind in cell_contours else [],
-    #                      'y': cell_contours[ind][:, 1] - yslice.start if ind in cell_contours else [],
-    #                      'sess': ind} for ind in range(len(session_data))]
-    #     contours = hv.Path(contour_list, vdims=session_dimension, label='Contours'
-    #                        ).opts(color='sess', cmap=contour_cmap, colorbar=True)
-    #
-    #     return hv.Overlay([imageplot, contours], label='Projection')    
-
-    # def interp_rois(cell_id: int, z_pos: float) -> hv.Image:
-    #     interpolator = get_likelihood_interpolator(cell_id)
-    #     im = interpolator(z_pos)
-    #     return hv.Image(interpolator(z_pos), bounds=(0, 0, im.shape[1], im.shape[0]), vdims=likelihood_dimension).opts(
-    #         cmap=cmap, invert_yaxis=True)  # type: ignore
-        
-    # max_proj_plot = hv.DynamicMap(max_proj, kdims=[cell_dimension], label='ProjectionAndContours').opts(framewise=True)
-    # interp_plot = hv.DynamicMap(interp_rois, kdims=[cell_dimension, z_dimension], label='Interpolated').opts(framewise=True)
-    # return max_proj_plot + interp_plot  # type: ignore
-
-    # raw Bokeh version
-    # make sliders
-    default_cell_id = valid_cell_ids[0]
-    cell_slider = CategoricalSlider(categories=[str(cell) for cell in valid_cell_ids], value=str(default_cell_id), title='Cell ID')
-    default_z = np.clip(np.round((min_z+max_z) / 2), min_z, max_z)
-    z_slider = Slider(start=min_z, end=max_z, value=default_z, step=0.2, title='Z position', direction='rtl')
-
-    # make plots
-    image_tooltips = [("(x,y)", "($x, $y)"), ('value', '@image')]
-
-    maxproj_plot = figure(title='Max-Z-projected raw footprints', frame_width=400, frame_height=400,
-                          match_aspect=True, tooltips=image_tooltips)
-    maxproj_plot.x_range.update(range_padding=0)
-    maxproj_plot.y_range.update(range_padding=0, flipped=True)
-
-    maxproj = get_maxproj(default_cell_id)
-    intensity_mapper = LinearColorMapper(low=min_raw_val, high=max_raw_val, palette=cmap(256))
-    yslice, xslice = plot_borders[default_cell_id].slices(dims)
-    maxproj_im = maxproj_plot.image(image=[maxproj], x=xslice.start, y=yslice.start,
-                                    dw=maxproj.shape[1], dh=maxproj.shape[0], color_mapper=intensity_mapper)
-    session_mapper = CategoricalColorMapper(factors=sess_names, palette=contour_cmap(len(sess_names)))
-    # TODO add contours to plot
-
-    interp_plot = figure(title='Interpolated likelihood', frame_width=400, frame_height=400,
-                         match_aspect=True, tooltips=image_tooltips)
-    interp_plot.x_range.update(range_padding=0)
-    interp_plot.y_range.update(range_padding=0, flipped=True)
-
-    interpolator = get_likelihood_interpolator(default_cell_id)
-    lik_im = interpolator(default_z)
-    likelihood_mapper = LinearColorMapper(low=0., high=1., palette=cmap(256))
-    interp_im = interp_plot.image(image=[lik_im], x=xslice.start, y=yslice.start,
-                                  dw=lik_im.shape[1], dh=lik_im.shape[0], color_mapper=likelihood_mapper)
-
-    # callbacks for sliders
-    def cell_cb(attr: str, old: str, new: str):
-        assert attr == 'value', 'Callback called for unexpected event'
-        if new == old:
-            return
-        
-        cell_id = int(new)
-        maxproj = get_maxproj(cell_id)
-        maxproj_im.data_source.patch({'image': [(0, maxproj)]})  # type: ignore  # replace old image with new one
-
-        interpolator = get_likelihood_interpolator(int(new))
-        lik_im = interpolator(z_slider.value)
-        interp_im.data_source.patch({'image': [(0, lik_im)]})  # type: ignore
-
-        # update bounds
-        yslice, xslice = plot_borders[cell_id].slices(dims)
-        maxproj_im.glyph.update(x=xslice.start, y=yslice.start, dh=maxproj.shape[0], dw=maxproj.shape[1])
-        interp_im.glyph.update(x=xslice.start, y=yslice.start, dh=lik_im.shape[0], dw=lik_im.shape[1])
-        for range in (maxproj_plot.x_range, maxproj_plot.y_range, interp_plot.x_range, interp_plot.y_range):
-            range.update(start=np.nan, end=np.nan)  # re-centers the image
-    
-    cell_slider.on_change('value', cell_cb)
-
-    def z_cb(attr: str, old: float, new: float):
-        assert attr == 'value', 'Callback called for unexpected event'
-        if new == old:
-            return
-        
-        interpolator = get_likelihood_interpolator(int(cell_slider.value))
-        lik_im = interpolator(new)
-        interp_im.data_source.patch({'image': [(0, lik_im)]})  # type: ignore
-
-    z_slider.on_change('value', z_cb)
-
-    plots = row(maxproj_plot, interp_plot, column(cell_slider, z_slider))
-    curdoc().theme = 'dark_minimal'
-    return pn.pane.Bokeh(plots, theme='dark_minimal')
 
 
 def plot_mean_in_square_region(sessinfo: 'cma.SessionAnalysis', center: tuple[int, int], radius=7, show_accepted=True,
@@ -2157,7 +1958,7 @@ def make_alignment_plot(mouse_id, rec_type, channel, sessions, n_cols=7):
     images = []
     names = []
     for sess_id in sessions:
-        sbx_files = find_sess_sbx_files(mouse_id, sess_id, rec_type=rec_type, remove_ext=True)
+        sbx_files, _ = find_sess_sbx_files(mouse_id, sess_id, rec_type=rec_type, remove_ext=True)
         if len(sbx_files) == 0:
             continue
         mean_image = average_raw_frames(sbx_files, channel=channel, frames=slice(0, 30), dview=cma.cluster.dview)

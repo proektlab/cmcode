@@ -223,62 +223,99 @@ class BorderSpec:
     @classmethod
     def around_point(
         cls, shape: tuple[int, int], center_point: tuple[float, float],
-        center_shape: tuple[Real, Real]) -> Self:
+        center_shape: tuple[int, int], edge_behavior: Literal['shift', 'clip'] = 'shift'
+        ) -> tuple[Self, Self]:
         """
         Make border for given center shape around a point, for an image of size shape
-        Shifts the border to keep it within bounds, maintaining the same shape if possible
-        If center_shape[i] is an int, result in that dimension is rounded so that it falls on a pixel boundary.
-        """
-        def get_dim_borders(dim: Literal[0, 1]) -> tuple[Real, Real]:
-            if center_shape[dim] >= shape[dim]:
-                start = end = 0  # just use maximal center
-            else:
-                center_coord = center_point[dim]
-                if isinstance(center_shape[dim], Integral):
-                    center_coord = round(center_coord)
-                    start_offset = center_shape[dim] // 2
-                else:
-                    start_offset = center_shape[dim] / 2
-                end_offset = center_shape[dim] - start_offset
-
-                start = center_coord - start_offset
-                end = shape[dim] - center_coord - end_offset
-                # should be able to shift to fit if necessary
-                if start < 0:
-                    end += start
-                    start = 0
-                elif end < 0:
-                    start += end
-                    end = 0
-                
-            return start, end
+        Returns (source_border, dest_border), so a destination image of size center_shape
+            can should be indexed by dest_border and assigned the source image indexed by source_border.
         
-        top, bottom = get_dim_borders(0)
-        left, right = get_dim_borders(1)
-        return cls(left=left, right=right, top=top, bottom=bottom)
+        edge_behavior:
+        - "shift": Shifts the border to keep it within bounds, maintaining the same shape if possible
+        - "clip": Clips off the out-of-bound area, maintinaing the same center and adjusting source_border
+
+        Each border is rounded so that it falls on a pixel boundary.
+        """
+        def get_dim_borders(dim: Literal[0, 1]) -> tuple[tuple[Real, Real], tuple[Real, Real]]:
+            """
+            returns ((source_start, source_end), (dest_start, dest_end)) for the given dimension
+            (where start and end refer to the amount to clip from each side, not indices)
+            """
+            center_coord = round(center_point[dim])
+
+            if center_shape[dim] >= shape[dim] and edge_behavior == 'shift':
+                # use 0 border for source and center in dest
+                source_start = source_end = 0
+                to_clip_in_dest = center_shape[dim] - shape[dim]
+                dest_start = to_clip_in_dest // 2
+                dest_end = to_clip_in_dest - dest_start
+            else:
+                dest_start = dest_end = 0
+                source_start = center_coord - center_shape[dim] // 2
+                source_end = shape[dim] - center_shape[dim] - source_start
+
+                # shift or clip to fit if necessary
+                match edge_behavior:
+                    case 'shift':
+                        if source_start < 0:
+                            source_end += source_start
+                            source_start = 0
+                        elif source_end < 0:
+                            source_start += source_end
+                            source_end = 0
+                    case 'clip':
+                        if source_start < 0:
+                            dest_start = -source_start
+                            source_start = 0
+                        if source_end < 0:
+                            dest_end = -source_end
+                            source_end = 0
+                    case _:
+                        raise ValueError('edge_behavior must be "shift" or "clip"')
+                
+            return (source_start, source_end), (dest_start, dest_end)
+        
+        (source_top, source_bottom), (dest_top, dest_bottom) = get_dim_borders(0)
+        (source_left, source_right), (dest_left, dest_right) = get_dim_borders(1)
+        source_border = cls(left=source_left, right=source_right, top=source_top, bottom=source_bottom)
+        dest_border = cls(left=dest_left, right=dest_right, top=dest_top, bottom=dest_bottom)
+        return source_border, dest_border
 
 
     def is_center_nonempty(self, shape: tuple[int, int]) -> bool:
         """Whether there are any pixels left in the center, given shape"""
         center_shape = self.center_shape(shape)
         return center_shape[0] > 0 and center_shape[1] > 0
+
     
-    def enclosing_square(self, shape: tuple[int, int], min_size=0.) -> Self:
+    def centered_square(
+        self, shape: tuple[int, int], size: int, edge_behavior: Literal['shift', 'clip'] = 'shift') -> tuple[Self, Self]:
         """
-        Transform into another BorderSpec that removes fewer or equal rows and columns than this one
+        Get a square centered on the centered of this border, if possible, or shifted to stay within bounds
+        Returns (source_border, dest_border) (2nd output is a border for a destination image of size (size, size))
+        """
+        center = self.center_point(shape)
+        return type(self).around_point(shape, center_point=center, center_shape=(size, size), edge_behavior=edge_behavior)
+
+
+    def enclosing_square(
+        self, shape: tuple[int, int], min_size=0, padding=0, edge_behavior: Literal['shift', 'clip'] = 'shift') -> tuple[Self, Self, int]:
+        """
+        Transform into another BorderSpec that removes fewer or equal rows and columns than this one (- padding on each side)
         and has a square center, if possible. Does nothing if the center is empty and min_size is 0.
+        Returns (source_border, dest_border, dest_size) (2nd output is a border for a destination image of size (dest_size, dest_size))
         """
         if not self.is_center_nonempty(shape) and min_size == 0:
-            return self
+            return self, type(self)(), 0
         
         height, width = self.center_shape(shape)
-        size = max(height, width, min_size)
+        size = max(height + 2 * padding, width + 2 * padding, min_size)
 
         if height == width == size:
-            return self
+            return self, type(self)(), size
 
-        center = self.center_point(shape)
-        return type(self).around_point(shape, center_point=center, center_shape=(size, size))
+        source_border, dest_border = self.centered_square(shape, size, edge_behavior=edge_behavior)
+        return source_border, dest_border, size
 
 
     def slices(self, shape: Sequence[int]) -> tuple[slice, slice]:
@@ -342,14 +379,7 @@ class BorderedImage:
     def shifted(self, x_shift: float, y_shift: float) -> 'BorderedImage':
         """Shift image and also adjust border"""
         shifted_image = shift_image(self.image, x_shift=x_shift, y_shift=y_shift)
-        
-        max_y, max_x = self.image.shape
-        new_left = np.clip(self.border.left_subpix + x_shift, 0, max_x)
-        new_right = np.clip(self.border.right_subpix - x_shift, 0, max_x)
-        new_top = np.clip(self.border.top_subpix + y_shift, 0, max_y)
-        new_bottom = np.clip(self.border.bottom_subpix - y_shift, 0, max_y)
-        shifted_border = BorderSpec(left=new_left, right=new_right, top=new_top, bottom=new_bottom)
-        
+        shifted_border = self.border.shifted(x_shift, y_shift) 
         return BorderedImage(image=shifted_image, border=shifted_border)
     
 
@@ -453,7 +483,7 @@ def merge_to_rgb(
     return rgb
 
 
-def shift_image(image: onp.ToFloat2D, x_shift: float, y_shift: float) -> np.ndarray:
+def shift_image(image: onp.ToFloat2D, x_shift: Real, y_shift: Real) -> np.ndarray:
     """Shift image by a number of pixels in X and Y"""
     shifts = (y_shift, x_shift)
     return ndimage.shift(image, shifts, order=1)

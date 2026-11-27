@@ -45,7 +45,7 @@ from cmcode.mcorr import MCResult, PiecewiseMCInfo  # to allow unpickling  # noq
 from cmcode.util import footprints, paths, naming
 from cmcode.util.cluster import Cluster
 from cmcode.util.compat import reconstruct_sessdata_obj
-from cmcode.util.image import make_merge, remap_image, BorderSpec, preprocess_proj_for_seed, imshow_scaled
+from cmcode.util.image import make_merge, shift_image, remap_image, BorderSpec, preprocess_proj_for_seed, imshow_scaled
 from cmcode.util.sbx_data import find_sess_sbx_files, get_trial_numbers_from_files
 from cmcode.util.scaled import ScaledDataFrame
 from cmcode.util.types import NoBatchFileError, NoMatchingResultError, MescoreBatch, MescoreSeries
@@ -1205,19 +1205,37 @@ class SessionAnalysis:
             return np.load(proj_path), completed_row
 
 
-    def get_borders(self, motion_corrected=True) -> list[BorderSpec]:
+    def get_borders(self, motion_corrected=True, strict=False, realigned_from_mcorr=False) -> list[BorderSpec]:
         if motion_corrected:
             # load from motion correction results
             if self.mc_result is None:
                 raise RuntimeError('Motion correction not run')
-            return self.mc_result.border_asym
+            borders = self.mc_result.border_strict if strict else self.mc_result.border_asym
+
+            if realigned_from_mcorr:
+                realign_shifts = self.mc_result.get_min_rigid_shifts_to_align()
+                borders = [
+                    border.shifted(x_shift=shifts.x, y_shift=shifts.y)
+                    for border, (_, shifts) in zip(borders, realign_shifts.iterrows())
+                ]
+            return borders
         else:
             if self.plane_tifs is None:
                 raise RuntimeError('Conversion to TIF not run')
             return [BorderSpec.equal(0)] * len(self.plane_tifs)
 
 
-    def get_projection(self, proj_type: str, blur_kernel_size=1, motion_corrected=True, from_transposed=True) -> onp.Array2D[np.floating]:
+    def get_projection(
+        self, proj_type: str, blur_kernel_size=1, motion_corrected=True, from_transposed=True,
+        realigned_from_mcorr=False) -> onp.Array2D[np.floating]:
+        """Get simple 2D projection (concatenated in X across planes), optionally correcting for mcorr relative shifts"""
+        if realigned_from_mcorr and motion_corrected:
+            # this will cause an indirect recursive call, but with realigned_from_mcorr=False
+            plane_projections = self.get_plane_projections(
+                proj_type, motion_corrected=True, from_transposed=from_transposed, exclude_border=False,
+                realigned_from_mcorr=True)
+            return np.concatenate(plane_projections, axis=1)
+
         if motion_corrected and from_transposed and proj_type in ('corr', 'mean', 'std', 'max'):
             # try loading from mesmerize
             if blur_kernel_size > 1:
@@ -1231,19 +1249,43 @@ class SessionAnalysis:
         return self.make_projection(
             proj_type, blur_kernel_size=blur_kernel_size, motion_corrected=motion_corrected, from_transposed=from_transposed)
 
+    
+    def realign_plane_projections_and_borders(
+        self, plane_projections: Sequence[onp.Array2D], borders: Sequence[BorderSpec]) -> tuple[list[onp.Array2D], list[BorderSpec]]:
+        """Realign plane projections and corresponding borders to correct relative mcorr shifts"""
+        if self.mc_result is None:
+            raise RuntimeError('Motion correction not run')
+
+        realign_shifts = self.mc_result.get_min_rigid_shifts_to_align()
+        new_projs: list[onp.Array2D] = []
+        new_borders: list[BorderSpec] = []
+
+        for (_, shifts), plane_proj, border in zip(realign_shifts.iterrows(), plane_projections, borders, strict=True):
+            new_projs.append(shift_image(plane_proj, x_shift=shifts.x, y_shift=shifts.y))
+            new_borders.append(border.shifted(x_shift=shifts.x, y_shift=shifts.y))
         
+        return new_projs, new_borders
+
+
     def get_projection_for_seed(
         self, type='mean', motion_corrected=True, from_transposed=True, blur_size=1, norm_medw: Optional[int] = None,
-        borders: Optional[list[BorderSpec]] = None, **seed_params_extra) -> tuple[onp.Array2D[np.floating], dict]:
+        borders: Optional[list[BorderSpec]] = None, strict_border=False, realigned_from_mcorr=False,
+        **seed_params_extra) -> tuple[onp.Array2D[np.floating], dict]:
         """
         Make 2D projection image to use for making seed with given params.
         Returns the projection along with any unused params
         """
         proj = self.get_projection(
-            proj_type=type, blur_kernel_size=blur_size, motion_corrected=motion_corrected, from_transposed=from_transposed)
+            proj_type=type, blur_kernel_size=blur_size, motion_corrected=motion_corrected, from_transposed=from_transposed,
+            realigned_from_mcorr=False)
 
         if borders is None:
-            borders = self.get_borders(motion_corrected=motion_corrected)
+            borders = self.get_borders(motion_corrected=motion_corrected, strict=strict_border)
+
+        if realigned_from_mcorr and motion_corrected:
+            plane_projs = np.split(proj, len(borders), axis=1)
+            plane_projs, borders = self.realign_plane_projections_and_borders(plane_projs, borders)
+            proj = np.concatenate(plane_projs, axis=1)
 
         if norm_medw is not None:
             proj = preprocess_proj_for_seed(proj, med_w=norm_medw, borders=borders)
@@ -1253,22 +1295,28 @@ class SessionAnalysis:
     
 
     def get_plane_projections(
-        self, projection_params: Union[str, dict], motion_corrected=True, from_transposed=True, exclude_border=True
-        ) -> list[onp.Array2D]:
+        self, projection_params: Union[str, Mapping[str, Any]], motion_corrected=True, from_transposed=True, exclude_border=False,
+        strict_border=False, realigned_from_mcorr=False) -> list[onp.Array2D]:
         if isinstance(projection_params, str):
             projection_params = {'type': projection_params}
 
         proj, seed_params_extra = self.get_projection_for_seed(
-            motion_corrected=motion_corrected, from_transposed=from_transposed, **projection_params)
+            motion_corrected=motion_corrected, from_transposed=from_transposed, strict_border=strict_border,
+            realigned_from_mcorr=False, **projection_params)
         borders: list[BorderSpec] = seed_params_extra['borders']
 
         plane_projs = np.split(proj, len(borders), axis=1)
+
+        if realigned_from_mcorr and motion_corrected:
+            # do the correction here
+            plane_projs, borders = self.realign_plane_projections_and_borders(plane_projs, borders)
+
         if exclude_border:
             plane_projs = [plane[border.slices(plane.shape)] for plane, border in zip(plane_projs, borders)]
         return plane_projs
 
 
-    def get_plane_projections_used_for_seed(self, exclude_border=False) -> list[onp.Array2D]:
+    def get_plane_projections_used_for_seed(self, exclude_border=False, realigned_from_mcorr=False) -> list[onp.Array2D]:
         """Get plane projections, loading from mesmerize result if possible or using seed_params"""
         ind = self.get_selected_index()
         plane_projs: Optional[list[np.ndarray]] = None
@@ -1281,8 +1329,12 @@ class SessionAnalysis:
             if proj_path.exists():
                 full_proj = np.load(proj_path)
                 plane_projs = np.split(full_proj, self.metadata['num_planes'], axis=1)
+                borders = self.get_borders(motion_corrected=True)
+
+                if realigned_from_mcorr:
+                    plane_projs, borders = self.realign_plane_projections_and_borders(plane_projs, borders)
+
                 if exclude_border:
-                    borders = self.get_borders(motion_corrected=True)
                     plane_projs = [plane[border.slices(plane.shape)] for plane, border in zip(plane_projs, borders)]
             else:
                 logging.warning('projection_for_seed not saved; recomputing with current seed params')
@@ -1290,22 +1342,41 @@ class SessionAnalysis:
         if plane_projs is None:
             # fall back to recomputing based on seed_params
             seed_params = asdict(self.params.cnmf_extra.seed_params)
-            plane_projs = self.get_plane_projections(seed_params, exclude_border=exclude_border)
+            plane_projs = self.get_plane_projections(
+                seed_params, exclude_border=exclude_border, realigned_from_mcorr=realigned_from_mcorr)
         
         return plane_projs
 
 
-    def get_zmax_projection(self, projection_params: Optional[Union[str, dict]] = None,
-                            exclude_border=False) -> onp.Array2D:
+    def get_zmax_projection(
+        self, projection_params: Optional[Union[str, dict]] = None, exclude_border=False,
+        realigned_from_mcorr=False) -> onp.Array2D:
         """
         Get max of temporal projection over planes for the given session.
         Defaults to using the projection used for the seed of the selected CNMF run if projection_params
         are not given.
+        If realiged_from_mcorr is true, undo shifts between planes from motion correction
         """
+        # check upfront to avoid wasting time
+        if realigned_from_mcorr:
+            if self.mc_result is None:
+                raise RuntimeError('No mcorr results; cannot realign planes')
+            shifts_to_align = self.mc_result.get_min_rigid_shifts_to_align()
+        else:
+            shifts_to_align = None
+
         if projection_params is None:
             plane_projs = self.get_plane_projections_used_for_seed(exclude_border=exclude_border)
         else:
             plane_projs = self.get_plane_projections(projection_params, exclude_border=exclude_border)
+
+        if shifts_to_align is not None:            
+            x_shifts = shifts_to_align.loc[:, 'x'].to_list()
+            y_shifts = shifts_to_align.loc[:, 'y'].to_list()
+            plane_projs = [
+                shift_image(plane, x_shift=x_shift, y_shift=y_shift)
+                for plane, x_shift, y_shift in zip(plane_projs, x_shifts, y_shifts)
+            ]
 
         return np.max(plane_projs, axis=0)
 
@@ -1976,98 +2047,97 @@ class SessionAnalysis:
         return np.array([d - depths[0] for d in depths])
 
 
-    def get_coms_3d(self, unit: Literal['um', 'pixels'] = 'pixels') -> ScaledDataFrame:
+    def get_coms_3d(self, unit: Literal['um', 'pixels'] = 'pixels', realigned_from_mcorr=False) -> ScaledDataFrame:
         """
         Calculates the center of mass of each component (distance from top left corner of top plane)
         This weights the 2D COMs according to the number of pixels
         The pixel size is taken into account, particularly spacing between z-planes which may be uneven.
         Return value is a 3D position object with vectors for x y and z positions in um.
         """
-        if self.cnmf_fit is None:
-            raise RuntimeError('No CNMF run selected')
-        
-        est = self.cnmf_fit.estimates
-        if est.A is None or est.dims is None:
-            raise RuntimeError('CNMF not run')
-
+        A = self.get_footprints(realigned_from_mcorr=realigned_from_mcorr)
         spacing_y = self.metadata['um_per_pixel_y']
         spacing_x = self.metadata['um_per_pixel_x']
 
         return footprints.get_coms_3d(
-            est.A, self.plane_size, um_per_pixel_x=spacing_x, um_per_pixel_y=spacing_y,
+            A, self.plane_size, um_per_pixel_x=spacing_x, um_per_pixel_y=spacing_y,
             depths=self.get_relative_depths().astype(float), unit=unit)
 
 
+    def get_footprints(self, realigned_from_mcorr=False, cell_indexer: Optional[np.ndarray] = None) -> sparse.csc_matrix:
+        """Just get A, optionally after realigning to undo shifts between planes from motion correction"""
+        if self.cnmf_fit is None:
+            raise RuntimeError('CNMF not run or selected')
+        est = self.cnmf_fit.estimates
+        if est.A is None:
+            raise RuntimeError('A should be populated')
+
+        A = sparse.csc_matrix(est.A)
+        if cell_indexer is not None:
+            try:
+                A = A[:, cell_indexer]
+            except IndexError as e:
+                raise ValueError('Not all cell indices are in range') from e
+
+        if realigned_from_mcorr:
+            if self.mc_result is None:
+                raise RuntimeError('No mcorr results; cannot realign planes')
+            shifts_to_align = self.mc_result.get_min_rigid_shifts_to_align()
+            x_shifts = shifts_to_align.loc[:, 'x'].to_numpy()
+            y_shifts = shifts_to_align.loc[:, 'y'].to_numpy()
+
+            A_shifted_planes = footprints.split_and_shift_footprints(
+                A, self.plane_size, x_shifts=x_shifts, y_shifts=y_shifts, subpixel_shift=False)
+
+            A = sparse.vstack(A_shifted_planes, format="csc")
+            
+        return A
+
+
     @overload
-    def get_xy_footprints(self, binarize: Literal[True], normalize: Literal[False], **binarize_kwargs) -> sparse.csc_matrix[np.bool_]:
+    def get_xy_footprints(
+        self, binarize: Literal[True], normalize: Literal[False], realigned_from_mcorr: bool = ...,
+        **binarize_kwargs) -> sparse.csc_matrix[np.bool_]:
         ...
 
     @overload
-    def get_xy_footprints(self, binarize: Literal[False] = ..., normalize: bool = ..., **binarize_kwargs) -> sparse.csc_matrix[np.floating]:
+    def get_xy_footprints(
+        self, binarize: Literal[False] = ..., normalize: bool = ..., realigned_from_mcorr: bool = ...,
+        **binarize_kwargs) -> sparse.csc_matrix[np.floating]:
         ...
     
-    def get_xy_footprints(self, binarize=False, normalize=True, **binarize_kwargs) -> sparse.csc_matrix:
+    def get_xy_footprints(
+        self, binarize=False, normalize=True, realigned_from_mcorr=False, **binarize_kwargs) -> sparse.csc_matrix:
         """
         Get footprints (A) of selected CNMF run compressed to just X/Y coordinates
         added across the z dimension and normalized.
+        Optionally, undo shifts between planes from motion correction
         """
         if normalize and binarize:
             logging.warning('normalize has no effect when binarize is true')
 
-        if self.cnmf_fit is None:
-            raise RuntimeError('CNMF not run or selected')
-        est = self.cnmf_fit.estimates
-        if est.A is None:
-            raise RuntimeError('A should be populated')
-
-        A = sparse.csc_matrix(est.A)
-        n_planes = self.metadata['num_planes']
-        if binarize:
-            xy_footprints = footprints.collapse_footprints_to_xy(A, n_planes, binarize=True, **binarize_kwargs)
+        if realigned_from_mcorr:
+            if self.mc_result is None:
+                raise RuntimeError('No mcorr results; cannot realign planes')
+            shifts_to_align = self.mc_result.get_min_rigid_shifts_to_align()
+            x_shifts = shifts_to_align.loc[:, 'x'].to_numpy()
+            y_shifts = shifts_to_align.loc[:, 'y'].to_numpy()
         else:
-            xy_footprints = footprints.collapse_footprints_to_xy(A, n_planes, binarize=False, **binarize_kwargs)
+            x_shifts = None
+            y_shifts = None
+
+        A = self.get_footprints(realigned_from_mcorr=False)
+        n_planes: int = self.metadata['num_planes']
+
+        if binarize:
+            xy_footprints = footprints.binarize_and_collapse_to_xy(
+                A, dims=self.plane_size, n_planes=n_planes, x_shifts=x_shifts, y_shifts=y_shifts,
+                subpixel_shift=False, **binarize_kwargs)
+        else:
+            xy_footprints = footprints.collapse_footprints_to_xy(
+                A, dims=self.plane_size, n_planes=n_planes, x_shifts=x_shifts, y_shifts=y_shifts, subpixel_shift=False)
             if normalize:
                 xy_footprints = footprints.normalize_footprints(xy_footprints)
         return xy_footprints
-    
-
-    @overload
-    def get_footprints_per_plane(self, binarize: Literal[False] = ..., normalize: bool = ..., **binarize_kwargs) -> list[sparse.csc_matrix[np.floating]]:
-        ...
-    
-    @overload
-    def get_footprints_per_plane(self, binarize: Literal[True], normalize: Literal[False] = ..., **binarize_kwargs) -> list[sparse.csc_matrix[np.bool_]]:
-        ...    
-
-    def get_footprints_per_plane(self, binarize=False, normalize=False, **binarize_kwargs) -> list[sparse.csc_matrix]:
-        """
-        Get masks (A) of selected CNMF run for each plane separately,
-        normalized so that each nonempty mask is a unit vector (if normalize is true)
-        """
-        if normalize and binarize:
-            logging.warning('normalize has no effect when binarize is true')
-
-        if self.cnmf_fit is None:
-            raise RuntimeError('CNMF not run or selected')
-        est = self.cnmf_fit.estimates
-        if est.A is None:
-            raise RuntimeError('A should be populated')
-
-        A = sparse.csc_matrix(est.A)
-        n_planes = self.metadata['num_planes']
-        if A.shape[0] % n_planes != 0:
-            raise RuntimeError('Number of planes does not go into number of pixels')
-        pix_per_plane = A.shape[0] // n_planes
-
-        xy_footprints_each: list[sparse.csc_matrix] = []
-        for k_plane in range(n_planes):
-            submat = A[pix_per_plane*k_plane:pix_per_plane*(k_plane+1), :]
-            if binarize:
-                submat = footprints.binarize_footprints(submat, **binarize_kwargs)
-            elif normalize:
-                submat = footprints.normalize_footprints(submat)
-            xy_footprints_each.append(submat)
-        return xy_footprints_each
 
 
     def save_estimates(self, save_background=False, format: Literal['.mat', '.npz'] = '.mat', 
@@ -2094,7 +2164,6 @@ class SessionAnalysis:
         cnmf_fit = cnmf_ext.load_CNMFExt(self.cnmf_fit_filename, dview=cluster.dview, quiet=True)
         self.cnmf_fit = cnmf_fit
         est = cnmf_fit.estimates
-        assert est.A is not None and est.dims is not None, 'Estimates elements should not be None - has CNMF been run?'
 
         export_dir = os.path.join(self.data_dir, 'export')
         os.makedirs(export_dir, exist_ok=True)
@@ -2247,8 +2316,7 @@ class SessionAnalysis:
             bg_proj, _ = self.get_projection_for_seed(**bg_type)
 
         # get ROIs
-        assert est.A is not None and est.dims is not None, 'No ROIs/dims in CNMF results?'
-        A = sparse.csc_matrix(est.A)
+        A = self.get_footprints()
         
         # restrict to single plane if requested
         if k_plane is not None:
@@ -2278,55 +2346,8 @@ class SessionAnalysis:
         if remove_border:
             assert self.mc_result is not None, 'No mcorr results?'
             border = self.mc_result.border_to_0
-            ax.set_ybound(border-0.5, est.dims[0]-0.5-border)
-            xsize = est.dims[1] if k_plane is None else self.plane_size[1]
-            ax.set_xbound(border-0.5, xsize-0.5-border)
-
-
-    def explore_components(self, force_windowed=False, accepted_only=True, order_by='default'):
-        # get correlation image
-        if self.cnmf_fit is None:
-            if (uuid := self.select_successful_run()) is None:
-                raise RuntimeError('No CNMF results to save (or multiple gridsearch runs, must select one')
-            else:
-                logging.info(f'Auto-selected successful run with uuid {uuid}')
-                assert self.cnmf_fit is not None
-        est = self.cnmf_fit.estimates
-        assert est.A is not None and est.idx_components is not None, 'Estimates elements should not be None - has CNMF been run?'
-
-        # determine indices and title
-        if accepted_only:
-            title = 'Accepted ROIs'
-            inds = est.idx_components
-        else:
-            title = 'All ROIs'
-            inds = range(est.A.shape[1])  # type: ignore
-        
-        if order_by.lower() == 'snr':
-            if est.SNR_comp is None:
-                raise RuntimeError('Cannot sort by component SNR - not calculated')
-            title += ', sorted by SNR'
-            inds = sorted(inds, key=lambda i: est.SNR_comp[i])  # type: ignore
-        elif 'corr' in order_by.lower():
-            if est.r_values is None:
-                raise RuntimeError('Cannot sort by spatial correlation - not calculated')
-            title += ', sorted by spatial correlation'
-            inds = sorted(inds, key=lambda i: est.r_values[i])  # type: ignore
-        elif 'cnn' in order_by.lower():
-            if est.cnn_preds is None:
-                raise RuntimeError('Cannot sort by CNN score - not calculated')
-            title += ', sorted by CNN confidence'
-            inds = sorted(inds, key=lambda i: est.cnn_preds[i])  # type: ignore
-        elif order_by.lower() != 'default':
-            raise ValueError('Unrecognized "order_by" value')
-                
-        corr_concat = self.get_projection('corr')
-        
-        if in_jupyter() and not force_windowed:
-            est.nb_view_components(img=corr_concat, idx=inds, cmap='gray', denoised_color=(0, 0, 1))
-        else:   
-            est.view_components(img=corr_concat, idx=inds, show_spatial_component=False, display_inds=list(inds))
-            plt.suptitle(title)
+            ax.set_ybound(border-0.5, bg_proj.shape[0]-0.5-border)
+            ax.set_xbound(border-0.5, bg_proj.shape[1]-0.5-border)
 
 
     def plot_background_components(self):
@@ -2588,10 +2609,11 @@ class SessionAnalysis:
 
 
     def save_roi_thumbnails(
-        self, roi_ids: Optional[Sequence[int]] = None, proj_type: Union[str, Mapping[str, Any], onp.Array2D[np.floating]] = 'mean',
-        box_size=25, vmin_pct=1., vmax_pct=99.96, cmap='gray', force=False) -> list[str]:
+        self, roi_ids: Sequence[int], proj_type: Union[str, Mapping[str, Any]] = 'mean',
+        box_size=25, expand_box_to_contain=True, padding=2, edge_behavior: Literal['shift', 'clip'] = 'clip',
+        weight_planes=True, vmin_pct=1., vmax_pct=99.96, cmap='gray', force=False) -> list[str]:
         """
-        Save square thumbnails of projections around each requested ROI (or all by default).
+        Save square thumbnails of projections around each requested ROI.
         Save location is "thumbnails" subdir of the export folder. Returns a list of saved paths.
         """
         if self.cnmf_fit is None:
@@ -2601,14 +2623,6 @@ class SessionAnalysis:
             raise RuntimeError('CNMF not done or not selected')
         uuid = self.get_selected_uuid()
         assert uuid is not None, 'Selected CNMF run does not have a UUID?'
-
-        n_comps = est.A.shape[1]  # type: ignore
-
-        if roi_ids is None:
-            roi_ids = range(n_comps)
-
-        if any([id not in range(n_comps) for id in roi_ids]):
-            raise RuntimeError('Not all roi_ids are in range')
         
         # make save dir
         thumbnail_dir = os.path.join(self.data_dir, 'export', 'thumbnails')
@@ -2631,20 +2645,22 @@ class SessionAnalysis:
             roi_ids = do_ids
             save_paths = do_paths
 
-        # get projection
-        if isinstance(proj_type, str):
-            proj = self.get_projection(proj_type)
-        elif isinstance(proj_type, Mapping):
-            proj, _ = self.get_projection_for_seed(**proj_type)
-        else:
-            assert isinstance(proj_type, np.ndarray), 'proj_type must be a string, dict, or the projection itself'
-            proj = proj_type
-        
-        A = sparse.csc_array(est.A)
-        thumbnails = footprints.extract_roi_thumbnails(A, roi_ids, proj, box_size=box_size, edge_fill_value=np.nan)
+        if len(save_paths) == 0:
+            return save_paths
+
+        # OK, we have some to do. Get FootprintsPerPlane object to use to compute them
+        fp_per_plane = footprints.FootprintsPerPlane.load_from_session_obj(
+            self, session_cell_ids=np.array(roi_ids), realigned_from_mcorr=True)
+
+        # get plane projections (also with realigned_from_mcorr)
+        plane_projs = self.get_plane_projections(proj_type, exclude_border=False, realigned_from_mcorr=True)
 
         fig, ax = plt.subplots()
-        for roi_id, path, img in zip(roi_ids, save_paths, tqdm(thumbnails, desc='Saving thumbnails...', unit='ROI')):
+        for i, path in enumerate(tqdm(save_paths, desc='Saving thumbnails...', unit='ROI')):
+            img = fp_per_plane.extract_roi_thumbnail(
+                i, plane_projs, box_size=box_size, edge_fill_value=np.nan, expand_box_to_contain=expand_box_to_contain,
+                padding=padding, edge_behavior=edge_behavior, weighted=weight_planes)
+
             # plot, taking colormap etc. into account
             vmin = float(np.percentile(img[~np.isnan(img)], vmin_pct))
             vmax = float(np.percentile(img[~np.isnan(img)], vmax_pct))
@@ -2795,6 +2811,7 @@ def identify_marked_rois(cnmf_obj: 'cnmf_ext.CNMFExt', cnmf_filename: Optional[s
     If force is false and the estimates object already contains 'idx_components_marked', skip.
     Then saves estimates to disk.
     Note it is probably a good idea to change n_planes and border from the defaults depending on the data.
+    FIXME: deprecated
     """
     est = cnmf_obj.estimates
     if est.A is None:
