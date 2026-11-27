@@ -4,7 +4,7 @@ import logging
 import math
 import os
 import time
-from typing import Optional, Union, cast, Callable, Literal, Any, Sequence
+from typing import Optional, Union, cast, Callable, Literal, Any, Sequence, Mapping
 
 from bokeh.document import Document
 from bokeh.io import curdoc
@@ -40,6 +40,7 @@ from sidecar import Sidecar
 
 import caiman
 from caiman.utils import sbx_utils
+from caiman.utils.visualization import get_contours as caiman_get_contours
 from caiman.source_extraction.cnmf import CNMF
 from mesmerize_core import MCorrExtensions, CaimanSeriesExtensions  # noqa: F401
 from mesmerize_viz._cnmf import CNMFVizContainer, CNMFDataFrameVizExtension, EvalController
@@ -363,6 +364,68 @@ def bokeh_apply_dark_background(root_model: Model, bg_color='#15191c'):
                 model.styles = {**model.styles, 'background-color': bg_color}
 
 
+def _crop_plane(frame: np.ndarray, plane: int, n_planes: int,
+                pre_apply: Optional[Callable[[np.ndarray], np.ndarray]] = None) -> np.ndarray:
+    """
+    Crop a frame consisting of planes concatenated along X (last axis) to just the given plane.
+    If pre_apply is given, it is applied to the full frame before cropping.
+    """
+    if pre_apply is not None:
+        frame = pre_apply(frame)
+    width = frame.shape[-1] // n_planes
+    return frame[..., plane * width:(plane + 1) * width]
+
+
+def normalize_plane_offsets(plane_offsets: Union[pd.DataFrame, np.ndarray, Sequence[Sequence[float]], None],
+                            n_planes: int) -> np.ndarray:
+    """
+    Convert plane offsets (shifts to apply to each plane's image, as returned by
+    MCResult.get_min_rigid_shifts_to_align) to an (n_planes, 2) array in (x, y) order.
+    Accepts a DataFrame with 'y' and 'x' columns, or an array-like of shape (n_planes, 2) in (y, x) order.
+    None means no offsets (all zeros).
+    """
+    if plane_offsets is None:
+        return np.zeros((n_planes, 2))
+
+    if isinstance(plane_offsets, pd.DataFrame):
+        offsets_yx = plane_offsets.loc[:, ['y', 'x']].to_numpy(dtype=float)
+    else:
+        offsets_yx = np.asarray(plane_offsets, dtype=float)
+
+    if offsets_yx.shape != (n_planes, 2):
+        raise ValueError(f'plane_offsets must have shape ({n_planes}, 2) (planes x [y, x]); got {offsets_yx.shape}')
+    return offsets_yx[:, ::-1].copy()
+
+
+def get_contours_per_plane(A, dims: tuple[int, int], n_planes: int) -> list[list[np.ndarray]]:
+    """
+    Get contours of each component separately for each plane, for 2D footprints where planes are
+    concatenated along X (dims = (Y, n_planes * W), F-order).
+    Returns a list (over planes) of lists (over components) of [x, y] coordinate arrays, in plane-local coordinates.
+    Components with no pixels in a plane get an all-NaN placeholder, so each plane has one entry per component.
+    """
+    y_size, x_size_total = dims
+    if x_size_total % n_planes != 0:
+        raise ValueError(f'Width of image ({x_size_total}) is not divisible by number of planes ({n_planes})')
+    plane_width = x_size_total // n_planes
+    plane_npix = y_size * plane_width
+    A = sparse.csc_matrix(A)
+
+    contours_per_plane: list[list[np.ndarray]] = []
+    for plane in range(n_planes):
+        # in F-order, each plane is a contiguous block of pixels
+        A_plane = A[plane * plane_npix:(plane + 1) * plane_npix, :]
+        plane_contours = caiman_get_contours(A_plane, (y_size, plane_width), swap_dim=False)
+        plane_coords = []
+        for contour in plane_contours:
+            coords = np.asarray(contour['coordinates'], dtype=float)
+            if coords.ndim != 2 or not np.any(np.isfinite(coords)):
+                coords = np.full((2, 2), np.nan)
+            plane_coords.append(coords)
+        contours_per_plane.append(plane_coords)
+    return contours_per_plane
+
+
 MetricName = Literal['snr', 'spatial_corr', 'cnn_score']
 
 class VisibleRangeCriterion:
@@ -397,6 +460,15 @@ class CNMFVizWideContainer(CNMFVizContainer):
     structural_tif_path: pass a path to structural movie tif to enable the following:
     - Marked/unmarked contour visibility and color modes
     - strucural_input and structural_mean image data options (background images)
+    separate_axes_per_plane: if True and n_planes > 1, show each plane in its own subplot rather than
+    concatenated along X. The grid shape (m, n) (default (n_images, 1)) becomes (m, n * n_planes), with the
+    planes of each image in adjacent columns. Any frame_apply in image_widget_kwargs (keyed by image index)
+    is applied to the full frame before cropping to each plane. Centering on a component centers all
+    subplots on a box containing the component's contours in all planes.
+    plane_offsets: only used with separate_axes_per_plane. Shifts that would be applied to each plane's image to
+    align the planes (e.g. from MCResult.get_min_rigid_shifts_to_align): a DataFrame with 'y' and 'x' columns,
+    or an array of shape (n_planes, 2) in (y, x) order. Each plane's image and contours are offset by these
+    amounts, which is equivalent to shifting that plane's (synchronized) viewport by the negative of the shifts.
     """
     IMAGE_OPTIONS = CNMFVizContainer.IMAGE_OPTIONS + [
         'structural_input',
@@ -419,19 +491,62 @@ class CNMFVizWideContainer(CNMFVizContainer):
         data_grid_kwargs: Optional[dict] = None,
         structural_tif_path: Optional[str] = None,
         n_planes: int = 1,
-        hist_nbins: int = 40
+        hist_nbins: int = 40,
+        separate_axes_per_plane: bool = False,
+        plane_offsets: Union[pd.DataFrame, np.ndarray, Sequence[Sequence[float]], None] = None
         ):
-        # enforce that the image grid is N x 1
+        # enforce that the image grid is N x 1 (or N x n_planes if separating planes)
         # assumes that 4 images are plotted by default (true in 0.1.0)
         n_images = 4 if image_data_options is None else len(image_data_options)
         self.n_planes = n_planes
-        
+        self._separate_planes = separate_axes_per_plane and n_planes > 1
+
+        # (x, y) offset of each plane's graphics, to align planes
+        if plane_offsets is not None and not self._separate_planes:
+            logging.warning('plane_offsets is ignored unless separate_axes_per_plane is True and n_planes > 1')
+            plane_offsets = None
+        self._plane_offsets = normalize_plane_offsets(plane_offsets, n_planes)
+
+        # state for separate planes mode (set in _get_row_data/_set_data)
+        self._plane_width = 0
+        self._contours_per_plane: list[list[np.ndarray]] = []
+        self._image_graphic_plane: dict[str, int] = {}  # maps image graphic loc (hex id of real graphic, same via proxy) to plane
+        # (shown histogram LUT, hidden LUTs that follow it) for each image type
+        self._lut_sync_groups: list[tuple[Any, list[Any]]] = []
+
         if image_widget_kwargs is None:
             image_widget_kwargs = dict()
+        else:
+            image_widget_kwargs = dict(image_widget_kwargs)  # avoid modifying caller's dict
 
         if 'grid_shape' not in image_widget_kwargs:  # still allow overriding
             image_widget_kwargs['grid_shape'] = (n_images, 1)
-        
+
+        if self._separate_planes:
+            # expand each subplot into n_planes adjacent subplots (one per plane)
+            grid_rows, grid_cols = image_widget_kwargs['grid_shape']
+            image_widget_kwargs['grid_shape'] = (grid_rows, grid_cols * n_planes)
+
+            # each subplot gets the full (wide) data and crops out its own plane.
+            # since gridplot is filled row-major, the planes of image i are at data indices i * n_planes + plane.
+            # A frame_apply that was passed in (keyed by image index) is applied before cropping.
+            frame_apply_in: Union[Callable[[np.ndarray], np.ndarray], Mapping[int, Callable[[np.ndarray], np.ndarray]], None] = \
+                image_widget_kwargs.get('frame_apply')
+            user_frame_apply: Mapping[int, Callable[[np.ndarray], np.ndarray]]
+            if frame_apply_in is None:
+                user_frame_apply = {}
+            elif isinstance(frame_apply_in, Mapping):
+                user_frame_apply = frame_apply_in
+            else:
+                # same as ImageWidget's handling of a single callable
+                user_frame_apply = {0: frame_apply_in}
+
+            image_widget_kwargs['frame_apply'] = {
+                i_image * n_planes + plane: partial(_crop_plane, plane=plane, n_planes=n_planes,
+                                                    pre_apply=user_frame_apply.get(i_image))
+                for i_image in range(n_images) for plane in range(n_planes)
+            }
+
         if 'grid_plot_kwargs' not in image_widget_kwargs:
             image_widget_kwargs['grid_plot_kwargs'] = dict()
             
@@ -606,13 +721,154 @@ class CNMFVizWideContainer(CNMFVizContainer):
         super()._row_changed(*args)
         self._metric_stream.event(curr_row=self.current_row)
 
-    def _set_data(self, data_arrays: dict[str, np.ndarray]):
+    def _get_row_data(self, index: int) -> dict[str, Any]:
+        data_arrays: dict[str, Any] = super()._get_row_data(index)
+        data_arrays['contours_wide'] = data_arrays['contours']
+
+        if self._separate_planes:
+            # repeat each image once per plane (each subplot crops out its plane with frame_apply)
+            data_arrays['images'] = [image for image in data_arrays['images'] for _ in range(self.n_planes)]
+
+            # compute contours separately for each plane
+            cnmf_obj = data_arrays['cnmf_obj']
+            dims = cnmf_obj.dims if cnmf_obj.dims is not None else cnmf_obj.estimates.dims
+            if dims is None or len(dims) != 2:
+                raise RuntimeError('separate_axes_per_plane requires 2D data with planes concatenated along X')
+            contours_per_plane = get_contours_per_plane(cnmf_obj.estimates.A, tuple(dims), self.n_planes)
+            data_arrays['contours_per_plane'] = contours_per_plane
+            self._plane_width = dims[1] // self.n_planes
+
+            # base class adds these contours to every subplot; replaced for other planes in _set_data
+            data_arrays['contours'] = (contours_per_plane[0],)
+
+        return data_arrays
+
+    def _make_separate_planes_image_widget(self, images: list):
+        """Create image widget for separate planes mode (same as in base class, but with a name for each subplot)"""
+        names = [f'{option} (plane {plane})' for option in self._image_data_options for plane in range(self.n_planes)]
+        self._image_widget = fpl.ImageWidget(
+            data=images,
+            names=names,
+            **self.image_widget_kwargs
+        )
+        self._image_widget.gridplot.renderer.add_event_handler(self._manual_toggle_component, "key_down")
+        self._image_widget.show()
+        self._setup_shared_luts()
+
+    def _setup_shared_luts(self):
+        """
+        For separate planes mode: show only one histogram LUT per image type, in the last plane's subplot
+        (rightmost), and hide the others. The hidden LUTs follow the vmin/vmax of the shown one.
+        All planes' LUTs are computed from the same (full) data, so their histograms are identical.
+        """
+        self._lut_sync_groups.clear()
+        subplots = list(self._image_widget.gridplot)
+        n_images = len(self._image_data_options)
+
+        for i_image in range(n_images):
+            group = subplots[i_image * self.n_planes:(i_image + 1) * self.n_planes]
+            if not all('histogram_lut' in subplot.docks['right'] for subplot in group):
+                continue  # histogram widget disabled
+
+            source_lut = group[-1].docks['right']['histogram_lut']
+            target_luts = []
+            for subplot in group[:-1]:
+                subplot.docks['right'].size = 0  # hide
+                target_luts.append(subplot.docks['right']['histogram_lut'])
+
+            # fires on user drag and when vmin/vmax are reset by set_data; runs after the LUT's own handler
+            source_lut.linear_region.selection.add_event_handler(
+                partial(self._sync_lut_group, source_lut, target_luts))
+            self._lut_sync_groups.append((source_lut, target_luts))
+
+        self._sync_all_luts()
+        self._equalize_plane_widths()
+
+    def _equalize_plane_widths(self):
+        """
+        For separate planes mode: fastplotlib (0.1.0a17) makes all grid columns equal, so the subplot with the
+        histogram LUT would have a narrower image than the other planes. Patch get_rect of each subplot and its
+        docks to use column widths such that, within each group of planes, the image areas are the same width
+        and the last column additionally has room for the LUT.
+        """
+        gridplot = self._image_widget.gridplot
+        subplots = list(gridplot)
+        n_planes = self.n_planes
+        ncols = gridplot.shape[1]
+
+        def lut_width() -> float:
+            return max((sp.docks['right'].size for sp in subplots if sp.position[1] % n_planes == n_planes - 1),
+                       default=0)
+
+        def column_layout(col: int, width_canvas: float) -> tuple[float, float, float]:
+            """Returns (uniform column width, new column x position, new column width)"""
+            uniform_width = width_canvas / ncols
+            group_width = uniform_width * n_planes
+            lut_w = lut_width()
+            image_width = (group_width - lut_w) / n_planes
+            group, plane = divmod(col, n_planes)
+            x_pos = group * group_width + plane * image_width
+            width = image_width + (lut_w if plane == n_planes - 1 else 0)
+            return uniform_width, x_pos, width
+
+        def make_get_rect(area, col: int, anchor_right: bool):
+            orig_get_rect = area.get_rect
+
+            def get_rect(*args):
+                rect = orig_get_rect(*args)
+                if rect is None:  # hidden dock
+                    return rect
+                rect = np.array(rect, dtype=float)
+                uniform_width, x_pos, width = column_layout(col, area.renderer.logical_size[0])
+                if anchor_right:
+                    # keep same offset from right edge of column
+                    rect[0] += (x_pos + width) - (col + 1) * uniform_width
+                else:
+                    # keep same offset from left edge of column, change width by difference in column width
+                    rect[0] += x_pos - col * uniform_width
+                    rect[2] += width - uniform_width
+                return rect
+            return get_rect
+
+        for subplot in subplots:
+            col = subplot.position[1]
+            setattr(subplot, 'get_rect', make_get_rect(subplot, col, anchor_right=False))
+            for dock_position, dock in subplot.docks.items():
+                setattr(dock, 'get_rect', make_get_rect(dock, col, anchor_right=dock_position == 'right'))
+
+        for subplot in subplots:
+            subplot.set_viewport_rect()
+            for dock in subplot.docks.values():
+                dock.set_viewport_rect()
+
+    @staticmethod
+    def _sync_lut_group(source_lut, target_luts: list, *_args):
+        """Copy vmin/vmax from source histogram LUT to target LUTs (and therefore their image graphics)"""
+        for lut in target_luts:
+            lut.vmin = source_lut.vmin
+            lut.vmax = source_lut.vmax
+
+    def _sync_all_luts(self):
+        for source_lut, target_luts in self._lut_sync_groups:
+            self._sync_lut_group(source_lut, target_luts)
+
+    def _set_data(self, data_arrays: dict[str, Any]):
+        if self._separate_planes and self._image_widget is None:
+            # create here so that each subplot gets a unique name
+            # (base class would use self._image_data_options as names, which has the wrong length)
+            self._make_separate_planes_image_widget(data_arrays['images'])
+
         super()._set_data(data_arrays)
 
-        # cache locations of coms
-        if len(self._image_data_options) > 0:
-            first_plot = self._image_widget.gridplot[self._image_data_options[0]]
-            self._cache_contour_coms(first_plot['contours'])
+        if self._separate_planes:
+            self._set_separate_plane_contours(data_arrays['contours_per_plane'])
+            # make sure contrast is consistent across planes after new data is set
+            self._sync_all_luts()
+            # image graphics may have been replaced and contours are new, so (re)apply offsets
+            self._apply_plane_offsets()
+
+        # cache locations of coms (in wide coordinates)
+        self._cache_contour_coms(data_arrays['contours_wide'][0])
 
         # this may disable the use_cnn checkbox, but it should not
         self._eval_controller.use_cnn_checkbox.disabled = False
@@ -637,31 +893,109 @@ class CNMFVizWideContainer(CNMFVizContainer):
             log_ind = curr_options.index('snr_comps_log')
             self._dropdown_contour_colors.options = curr_options[:log_ind] + curr_options[log_ind+1:]
 
-    def _cache_contour_coms(self, line_collection):
+    def _set_separate_plane_contours(self, contours_per_plane: list[list[np.ndarray]]):
         """
-        save centers of mass of contours to use in _euclidean later
+        For separate planes mode: replace contours in subplots for planes other than 0 (which the base class
+        filled with plane 0 contours) with the contours for that plane, and re-link click events.
+        """
+        self._contours_per_plane = contours_per_plane
+        self._contour_graphics.clear()
+        self._image_graphic_plane.clear()
+
+        for subplot_ind, subplot in enumerate(self._image_widget.gridplot):
+            # gridplot is filled row-major, so data index == subplot index
+            plane = subplot_ind % self.n_planes
+            image_graphic = cast(fpl.ImageGraphic, subplot['image_widget_managed'])
+            self._image_graphic_plane[image_graphic.loc] = plane
+
+            if plane == 0:
+                contour_graphic = cast(fpl.LineCollection, subplot['contours'])
+            else:
+                subplot.delete_graphic(subplot['contours'])
+                contour_graphic = subplot.add_line_collection(
+                    contours_per_plane[plane],
+                    colors=self._random_colors,
+                    name='contours'
+                )
+                # remove link to deleted contour graphic
+                image_graphic.registered_callbacks.clear()
+                image_graphic.link(
+                    'click',
+                    target=contour_graphic,
+                    feature='thickness',
+                    new_data=5,
+                    callback=self._euclidean
+                )
+            self._contour_graphics.append(contour_graphic)
+
+    def _apply_plane_offsets(self):
+        """
+        For separate planes mode: move each plane's image and contours by its plane offset in world coordinates.
+        Since the subplots share a camera, this is equivalent to shifting each plane's viewport by the negative offset.
+        Click handling is unaffected because image pick indices are in data coordinates.
+        """
+        for subplot_ind, subplot in enumerate(self._image_widget.gridplot):
+            x_offset, y_offset = self._plane_offsets[subplot_ind % self.n_planes]
+            for graphic_name in ['image_widget_managed', 'contours']:
+                if graphic_name in subplot:
+                    graphic = subplot[graphic_name]
+                    graphic.position_x = x_offset
+                    graphic.position_y = y_offset
+
+    def _cache_contour_coms(self, contours: Sequence[np.ndarray]):
+        """
+        save centers of mass of contours (list of coordinate arrays) to use in _euclidean later
         override to treat disconnected components of contour separately
         """
         coms: list[np.ndarray] = []
         rois: list[int] = []  # component for each com; can be multiple coms for a single component
 
-        for roi, contour in enumerate(line_collection.graphics):
-            coords = contour.data()
-            this_coms = get_coms_of_disconnected_coords(coords)
+        for roi, coords in enumerate(contours):
+            this_coms = get_coms_of_disconnected_coords(np.asarray(coords)[:, :2])
             coms.extend(this_coms)
             rois.extend([roi] * len(this_coms))
-        
-        self._contour_coms = np.stack(coms)
+
+        coms_xy = np.stack(coms)
+        # add z = 0 to match click coordinates
+        self._contour_coms = np.column_stack([coms_xy, np.zeros(len(coms_xy))])
         self._contour_rois = np.array(rois)
-    
+
     def _euclidean(self, source, target, event, new_data):
         """maps click events to contour"""
         # euclidean distance to find closest index of com
-        indices = np.array(event.pick_info["index"])
+        indices = np.array(event.pick_info["index"], dtype=float)
+        if self._separate_planes:
+            # convert from plane coordinates to wide coordinates
+            indices[0] += self._image_graphic_plane.get(source.loc, 0) * self._plane_width
         indices = np.append(indices, [0])
 
-        ix = int(np.linalg.norm((self._contour_coms - indices), axis=1).argsort()[0])
+        ix = int(np.nanargmin(np.linalg.norm((self._contour_coms - indices), axis=1)))
         self.set_component_index(self._contour_rois[ix])
+
+    def _zoom_into_component(self, index: int):
+        if not self._separate_planes:
+            super()._zoom_into_component(index)
+            return
+
+        # find bounding box of contours across all planes (in world coordinates, i.e. including plane offsets)
+        coords = np.concatenate([
+            plane_contours[index][:, :2] + offset
+            for plane_contours, offset in zip(self._contours_per_plane, self._plane_offsets)
+        ], axis=0)
+        coords = coords[np.all(np.isfinite(coords), axis=1)]
+        if len(coords) == 0:
+            return
+        bbox_min = coords.min(axis=0)
+        bbox_max = coords.max(axis=0)
+        center = (bbox_min + bbox_max) / 2
+        radius = float(np.linalg.norm(bbox_max - bbox_min)) / 2
+
+        for subplot in self._image_widget.gridplot:
+            # show_object also accepts a bounding sphere (x, y, z, r), though not annotated as such
+            subplot.camera.show_object(
+                (center[0], center[1], 0., radius),  # type: ignore
+                scale=self.zoom_components_scale.value
+            )
     
     def _set_manual(self):
         self._manual_curation_controller.apply_to_cnmf(self._cnmf_obj_ext)

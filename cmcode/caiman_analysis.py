@@ -2360,16 +2360,22 @@ class SessionAnalysis:
         return caiman_viz.plot_background_components(est.f, est.b, dims=est.dims)
 
 
-    def show_cnmf_results(self, image_data_options: Optional[list[str]] = None, add_residuals=False, add_background=False):
+    def show_cnmf_results(self, image_data_options: Optional[list[str]] = None, add_residuals=False, add_background=False,
+                          separate_axes_per_plane=False, realign_planes=True):
         """
         Make CNMF visualization of completed runs with controls to adjust automatic evaluation & manual accepted/rejected cells,
         linked to this object so that saving updates & saves the parameters if appropriate.
+        If separate_axes_per_plane is True and there are multiple planes, each plane is shown in its own subplot.
+        If realign_planes is also True, plane viewports are offset to correct relative mcorr shifts between planes.
         """
-        viz = self._get_cnmf_visualization(image_data_options=image_data_options, add_residuals=add_residuals, add_background=add_background)
+        viz = self._get_cnmf_visualization(image_data_options=image_data_options, add_residuals=add_residuals,
+                                           add_background=add_background, separate_axes_per_plane=separate_axes_per_plane,
+                                           realign_planes=realign_planes)
         return viz.show()
 
     def _get_cnmf_visualization(
-        self, image_data_options: Optional[list[str]] = None, add_residuals=False, add_background=False) -> 'caiman_viz.CNMFVizWideContainer':
+        self, image_data_options: Optional[list[str]] = None, add_residuals=False, add_background=False,
+        separate_axes_per_plane=False, realign_planes=True) -> 'caiman_viz.CNMFVizWideContainer':
         batch = self.get_gridsearch_results()
         is_completed = [out is not None and out['success'] for out in batch.outputs]
         if not any(is_completed):
@@ -2389,9 +2395,16 @@ class SessionAnalysis:
 
         temporal_kwargs = {'add_background': add_background, 'add_residuals': add_residuals}
 
+        plane_offsets = None
+        if realign_planes and separate_axes_per_plane:
+            if self.mc_result is None:
+                raise RuntimeError('No mcorr results; cannot realign planes')
+            plane_offsets = self.mc_result.get_min_rigid_shifts_to_align()
+
         viz: caiman_viz.CNMFVizWideContainer = completed_runs.cnmf.viz_wide(
             image_data_options=image_data_options, image_widget_kwargs={'cmap': 'gray'}, n_planes=self.metadata['num_planes'],
-            start_index=completed_runs.iloc[start_i].name, temporal_kwargs=temporal_kwargs)
+            start_index=completed_runs.iloc[start_i].name, temporal_kwargs=temporal_kwargs,
+            separate_axes_per_plane=separate_axes_per_plane, plane_offsets=plane_offsets)
 
         viz.on_save(partial(self._update_params_from_viz, viz))
         return viz
