@@ -1,6 +1,6 @@
 from collections.abc import Mapping, Sequence, Iterable
 from copy import deepcopy
-from dataclasses import dataclass, field, InitVar
+from dataclasses import dataclass, field, asdict, InitVar
 from datetime import date
 from functools import partial
 from itertools import pairwise, chain
@@ -3516,7 +3516,7 @@ def register_ROIs_multisession_3D(
         'interp_type': interp_type,
         'after_realigning_planes': True,
         'use_kap': use_kap,
-        'kap_settings': kap_settings
+        'kap_settings': asdict(kap_settings) if kap_settings else None
     }
     if session_matcher.pairwise_match_costs is not None:
         save_data['pairwise_match_costs'] = session_matcher.pairwise_match_costs
