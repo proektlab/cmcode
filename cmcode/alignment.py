@@ -26,14 +26,16 @@ import pandas as pd
 from pandas._libs.missing import NAType
 from scipy import sparse, signal, optimize, stats, interpolate
 
-from cmcode import caiman_analysis as cma
+from cmcode import caiman_analysis as cma, caiman_params as cmp
 from cmcode.cmcustom import compute_matching_performance, my_com, distance_masks_per_plane
 from cmcode.util import footprints as footprint_utils
+from cmcode.util.cluster import DViewType
 from cmcode.util.sbx_data import average_raw_frames, find_sess_sbx_files, get_trial_numbers_from_files
 from cmcode.util.image import (BorderSpec, remap_points, remap_points_from_df,
                                remap_image, shift_image, calc_weighted_median)
 from cmcode.util.naming import make_sess_name, make_sess_names, split_sess_names, format_sess_name
-from cmcode.util.paths import get_root_data_dir, get_processed_dir, make_timestamped_filename, get_latest_timestamped_file
+from cmcode.util.paths import (get_root_data_dir, get_processed_dir, make_timestamped_filename,
+                               get_latest_timestamped_file, get_all_timestamped_files)
 from cmcode.util.scaled import ScaledDataFrame, ScaledSeries, make_um_df, make_pixel_df
 from cmcode.util.types import NoMultisessionResults, MaybeSparse, BadFitError, Array5D
 
@@ -71,13 +73,11 @@ def is_bidi(sbx_filename: Optional[str] = None, info: Optional[dict] = None) -> 
 def get_stack_file(mouse_id: Union[int, str], sess_id: int, run_id: Optional[int] = None, stack_rec_type: str = 'dlx_calibration') -> str:
     """Find sbx file with stack (defaulting to last run/trial)"""
     if run_id is not None:
-        found_files = find_sess_sbx_files(mouse_id=mouse_id, sess_id=sess_id, trials_to_include=[run_id],
-                                          rec_type=stack_rec_type, remove_ext=True)
+        found_files, _ = find_sess_sbx_files(
+            mouse_id=mouse_id, sess_id=sess_id, trials_to_include=[run_id], rec_type=stack_rec_type, remove_ext=True)
     else:
         # find all files and take the one with highest trial number
-        all_files = find_sess_sbx_files(mouse_id=mouse_id, sess_id=sess_id, rec_type=stack_rec_type, remove_ext=True)
-        trial_numbers, has_number = get_trial_numbers_from_files(all_files)
-        all_files = [f for f, valid in zip(all_files, has_number) if valid]
+        all_files, trial_numbers = find_sess_sbx_files(mouse_id=mouse_id, sess_id=sess_id, rec_type=stack_rec_type, remove_ext=True)
         all_files_sorted = [f for _, f in sorted(zip(trial_numbers, all_files))]
         found_files = all_files_sorted[-1:]
     
@@ -407,8 +407,9 @@ def get_offset_of_stack_from_ref(mouse_id: Union[int, str], ref_sess: int, stack
     info_stack = sbx_utils.loadmat_sbx(stack_file)
 
     # get Y x X x planes reference
-    ref_files = find_sess_sbx_files(mouse_id=mouse_id, sess_id=ref_sess, trials_to_include=[ref_trial],
-                                    rec_type=ref_rec_type, remove_ext=True)
+    ref_files, _ = find_sess_sbx_files(
+        mouse_id=mouse_id, sess_id=ref_sess, trials_to_include=[ref_trial], rec_type=ref_rec_type, remove_ext=True)
+
     if len(ref_files) == 1:
         ref_file = ref_files[0]
         skip_odd = is_bidi(sbx_filename=ref_file) or is_bidi(info=info_stack)
@@ -885,7 +886,7 @@ def align_templates(
             if template1.shape != dims:
                 raise ValueError('Templates must have matching dimensions')
 
-            planes2 = np.split(template1, n_planes, axis=1)
+            planes1 = np.split(template1, n_planes, axis=1)
     else:
         dims = template2.shape
 
@@ -1111,7 +1112,7 @@ def align_templates_allpairs(
         if any(not isinstance(template, Mapping) or any(pl.shape != plane_shape for pl in template.values()) for template in templates):
             raise ValueError('If provided as mappings, each plane must have the same shape.')
 
-        shape = (plane_shape[0], plane_shape[1] * len(templates[0]))
+        shape = (plane_shape[0], plane_shape[1] * len(templates[0]))  # here we assume all templates have the same number of planes
     else:
         shape = templates[0].shape
         if any(not isinstance(template, np.ndarray) or template.shape != shape for template in templates[1:]):
@@ -1149,12 +1150,70 @@ def align_templates_allpairs(
     return remaps
 
 
+@dataclass
+class RemapMatchingInfo:
+    """Data needed to match remap results"""
+    sess_name: str
+    metadata: dict[str, Any]
+    params: cmp.UpToMcorrParamStruct
+
+
+def get_indices_of_matching_remaps(
+    mapping_path: str, matching_info: Sequence[RemapMatchingInfo], 
+    after_realigning_planes: bool) -> onp.Array1D[np.integer]:
+    """
+    Look for each given session in the given mappings file, checking up to MCORR params to ensure
+    that compatible templates were used. Returns a list with the index of each session in the file,
+    or -1 if it was not found.
+    
+    after_realigning_planes, which marks whether the mappins is done after undoing motion correction
+    offset between planes, must match what is saved in the 'after_realign' field (default false). 
+    """
+    indices = np.full(len(matching_info), -1)
+    with np.load(mapping_path) as mapping_f:
+        if 'params' not in mapping_f:
+            logging.info(f'Mapping file {os.path.split(mapping_path)[1]} has no saved params; skipping')
+            return indices
+
+        is_after_realign = mapping_f.get('after_realign', False)
+        if is_after_realign != after_realigning_planes:
+            return indices
+
+        for i, info in enumerate(matching_info):
+            name_matches = np.flatnonzero(info.sess_name == mapping_f['sess_names'])
+            for match_ind in name_matches:
+                # compare saved params
+                params_saved = cmp.UpToMcorrParamStruct.model_validate_json(mapping_f['params'][match_ind])
+                if params_saved.do_params_match(info.params, info.metadata):
+                    indices[i] = match_ind
+                    break
+    return indices
+
+
+def load_remaps_with_indices(mapping_path: str, indices: Union[Sequence[int], onp.Array1D[np.integer]]) -> Array5D[np.floating]:
+    """Load remap data with the given indices from the npz file"""
+    # get correct row/column indices, given the diagonal is skipped
+    row_inds = np.tile(np.asarray(indices)[:, np.newaxis], (1, len(indices)-1))
+    col_inds = np.empty_like(row_inds)
+    for i, ind in enumerate(indices):
+        ci = np.concatenate([indices[:i], indices[i+1:]])
+        ci[ci >= ind] -= 1
+        col_inds[i, :] = ci
+
+    with np.load(mapping_path) as mapping_f:
+        return mapping_f['xy_remaps'][row_inds, col_inds, ...]
+
+
 def load_remaps_allpairs(mapping_path: str, sess_names: Sequence[str]) -> tuple[Sequence[bool], Array5D[np.floating]]:
     """
     Load x/y mappings from an npz file, between the sessions specified in sess_names.
     The result is of shape from_session x to_session x (x,y) x source_x x source_y.
     Also, self-mappings are excluded, so mappings[i, j] is i -> j if j < i but i -> j+1 if j >= i.
     Returns (b_found, mappings) where b_found[i] is true if the i'th session was found in the file.
+
+    Since it does not check for matching parameters, this function should be use only when we
+    are certain that this is the correct file, e.g. when reloading remaps after alignment
+    when the remap path (with date string) is saved with the results.
     """
     with np.load(mapping_path) as mapping_f:
         if np.array_equal(mapping_f['sess_names'], sess_names):
@@ -1179,14 +1238,16 @@ def compute_flat_remaps_for_sessions(
         mouse_id: Union[int, str], sess_ids: Sequence[Union[int, str]], rec_type='learning_ppc',
         tags: Union[None, Sequence[Optional[str]]] = None, rigid_offsets: Optional[ScaledDataFrame] = None,
         max_initial_shift=50, max_additional_shift=10, max_deviation_rigid=6, projection_params: Optional[Union[str, dict]] = None,
-        precomputed_remaps: Optional[Array5D[np.floating]] = None, precomputed_mask: Sequence[bool] = ()) -> Array5D[np.floating]:
+        precomputed_remaps: Optional[Array5D[np.floating]] = None, precomputed_mask: Sequence[bool] = (),
+        after_realigning_planes=True) -> Array5D[np.floating]:
     """
     Compute all the flat (non-planewise) remaps between pairs of given sessions,
     combining with any precomputed remaps that are provided.
     """
     logging.info('Loading z-stack for each session')
     templates, borders = get_zmax_templates_and_borders_multisession(
-        mouse_id, sess_ids, rec_type=rec_type, tags=tags, include_dead_pixel_border=True, projection_params=projection_params)
+        mouse_id, sess_ids, rec_type=rec_type, tags=tags, include_dead_pixel_border=True, projection_params=projection_params,
+        after_realigning_planes=after_realigning_planes)
 
     if rigid_offsets is not None:
         logging.info('Using saved rigid X/Y offsets')
@@ -1211,7 +1272,8 @@ def compute_planewise_remaps_for_sessions(
         tags: Union[None, Sequence[Optional[str]]] = None, rigid_offsets: Optional[ScaledDataFrame] = None,
         max_initial_shift=50, max_additional_shift=10, max_deviation_rigid=6, projection_params: Optional[Union[str, dict]] = None,
         precomputed_remaps: Optional[Array5D[np.floating]] = None, precomputed_mask: Sequence[bool] = (),
-        use_rigid_offsets_for_yx_guess=False, use_maxproj_for_yx_guess=False) -> Array5D[np.floating]:
+        use_rigid_offsets_for_yx_guess=False, use_maxproj_for_yx_guess=False,
+        after_realigning_planes=True) -> Array5D[np.floating]:
     """
     Compute all the planewise remaps between pairs of given sessions, combining with any precomputed
     remaps that are provided. If rigid_offsets is not given, assumes all sessions are aligned in Z.
@@ -1225,7 +1287,7 @@ def compute_planewise_remaps_for_sessions(
     # load mapping from Z position in um to plane projection for each session
     templates, borders = get_z_mapping_templates_and_borders_multisession(
         mouse_id, sess_ids, z_positions, rec_type=rec_type, tags=tags, projection_params=projection_params,
-        include_dead_pixel_border=True)
+        include_dead_pixel_border=True, after_realigning_planes=after_realigning_planes)
     
     if rigid_offsets is not None and use_rigid_offsets_for_yx_guess:
         logging.info('Using saved rigid X/Y offsets')
@@ -1260,15 +1322,20 @@ def compute_planewise_remaps_for_sessions(
 def load_or_compute_remaps_for_sessions(
         mouse_id: Union[int, str], sess_ids: Sequence[Union[int, str]], rec_type='learning_ppc',
         tags: Union[None, Sequence[Optional[str]]] = None, grouptag: Optional[str] = None,
-        use_saved_mappings: Optional[bool] = None,  # the remaining options are only relevant if computing mappings
+        uuids: Optional[Sequence[Optional[str]]] = None, use_saved_mappings: Optional[bool] = None,
+        # the remaining options are only relevant if computing mappings
         save_mappings_with_grouptag: Optional[bool] = None, rigid_offsets: Optional[ScaledDataFrame] = None,
         use_rigid_offsets_for_yx_guess=False, max_initial_shift=50, max_additional_shift=10, max_deviation_rigid=6,
-        projection_params: Optional[Union[str, dict]] = None, planewise=True) -> tuple[Array5D[np.floating], str]:
+        projection_params: Optional[Union[str, dict]] = None, planewise=True, after_realigning_planes=True
+        ) -> tuple[Array5D[np.floating], str]:
     """
     Helper to load nonrigid mappings between sessions for the given sessions or compute them if they
     are not saved. If computing mappings, rigid_offsets will be used for the initial guesses if it is not None.
     See register_ROIs_multisession_3D for the other parameters.
     See load_remaps_allpairs for the format of the returned mappings array.
+
+    If UUIDs are specified for each session, these are selected to get the correct params to match
+        with saved params in matchings files; otherwise, the current parameters in the latest files are used.
 
     use_saved_mappings is a ternary flag:
         - If False, skips trying to load and just computes the mappings
@@ -1279,6 +1346,9 @@ def load_or_compute_remaps_for_sessions(
     """
     sess_names = make_sess_names(sess_ids, tags)
     sess_ids, tags = split_sess_names(sess_names)
+
+    if uuids is None:
+        uuids = [None] * len(sess_ids)
 
     processed_dir = get_processed_dir(mouse_id, rec_type=rec_type)
     alignment_dir = os.path.join(processed_dir, 'alignment')
@@ -1291,37 +1361,55 @@ def load_or_compute_remaps_for_sessions(
     xy_remaps = None
     loaded_from_untagged = False
     mapping_load_path = None
+
+    # gather data needed to tell whether mappings match (and to save at the end)
+    matching_info: list[RemapMatchingInfo] = []
+    for sess_name, uuid in zip(sess_names, uuids):
+        sessinfo = cma.load_latest(mouse_id, sess_name, rec_type=rec_type)
+        if uuid is not None:
+            sessinfo.select_cnmf_run(uuid, quiet=True, save=False)
+        matching_info.append(RemapMatchingInfo(sess_name=sess_name, metadata=sessinfo.metadata, params=sessinfo.params))
+
     if use_saved_mappings is False:
         logging.info('Not trying to load mappings since use_saved_mappings is false')
     elif not os.path.exists(alignment_dir):
         logging.info('Alignment dir not found; creating')
         os.mkdir(alignment_dir)
     else:
-        # find latest tagged or untagged saved file
-        if tagged_fn_pattern is None or (mapping_load_path := get_latest_timestamped_file(alignment_dir, tagged_fn_pattern)) is None:
-            mapping_load_path = get_latest_timestamped_file(alignment_dir, untagged_fn_pattern)
-            if mapping_load_path is not None:
-                loaded_from_untagged = True
+        # check files to find which has (the most) matching sessions, including params - start with tagged, then untagged
+        files_to_check = get_all_timestamped_files(alignment_dir, untagged_fn_pattern)
+        if tagged_fn_pattern is not None:
+            files_to_check = get_all_timestamped_files(alignment_dir, tagged_fn_pattern) + files_to_check
 
-        if mapping_load_path is not None:
-            logging.info('Loading saved nonrigid X/Y mappings between every pair of sessions')
-            if mapping_load_path.endswith('.npz'):
-                mappings_found, xy_remaps = load_remaps_allpairs(mapping_load_path, sess_names)
-                if all(mappings_found):
-                    return xy_remaps, mapping_load_path
-
-                logging.warning('The following sessions did not have saved mappings: ' +
-                                ', '.join([sess for sess, found in zip(sess_names, mappings_found) if not found]))
-            else:
-                xy_remaps = np.load(mapping_load_path)
-                if xy_remaps.shape[0] == len(sess_names):
-                    return xy_remaps, mapping_load_path
-                
-                logging.warning('Loading saved mappings failed: wrong number of mappings')
-                xy_remaps = None
-        else:
+        if len(files_to_check) == 0:
             logging.warning('No saved mappings found')
+        else:
+            logging.info('Looking for saved nonrigid X/Y mappings between every pair of sessions')
+            inds_per_file = np.zeros((len(files_to_check), len(sess_names)), dtype=int)
+            for i, file in enumerate(files_to_check):
+                inds_per_file[i, :] = get_indices_of_matching_remaps(file, matching_info, after_realigning_planes)
 
+            # find the file with the most matching sessions
+            n_found_per_file = np.sum(inds_per_file != -1, axis=1)
+            best_file_ind = np.argmax(n_found_per_file)
+            n_found = n_found_per_file[best_file_ind]
+            mappings_found = inds_per_file[best_file_ind] != -1
+
+            if n_found == 0:
+                logging.warning('None of the requested sessions had matching saved mappings')
+                xy_remaps = None
+            else:
+                mapping_load_path = files_to_check[best_file_ind]
+                logging.info(f'Loading mappings from {mapping_load_path}')
+                xy_remaps = load_remaps_with_indices(mapping_load_path, inds_per_file[best_file_ind, mappings_found])
+
+                if n_found == len(sess_names):
+                    return xy_remaps, mapping_load_path
+                else:
+                    logging.warning('The following sessions did not have matching saved mappings: ' +
+                    ', '.join([sess for sess, found in zip(sess_names, mappings_found) if not found]))
+
+    # if we're here, not all mappings were found.
     if use_saved_mappings:
         raise RuntimeError('Failed to load mappings and use_saved_mappings is true, so not computing')
     elif use_saved_mappings is None:
@@ -1331,13 +1419,13 @@ def load_or_compute_remaps_for_sessions(
         xy_remaps = compute_planewise_remaps_for_sessions(
             mouse_id, sess_ids, rec_type=rec_type, tags=tags, rigid_offsets=rigid_offsets, use_rigid_offsets_for_yx_guess=use_rigid_offsets_for_yx_guess,
             max_initial_shift=max_initial_shift, max_additional_shift=max_additional_shift, max_deviation_rigid=max_deviation_rigid,
-            projection_params=projection_params, precomputed_remaps=xy_remaps, precomputed_mask=mappings_found
+            projection_params=projection_params, precomputed_remaps=xy_remaps, precomputed_mask=mappings_found, after_realigning_planes=after_realigning_planes
         )
     else:
         xy_remaps = compute_flat_remaps_for_sessions(
             mouse_id, sess_ids, rec_type=rec_type, tags=tags, rigid_offsets=rigid_offsets if use_rigid_offsets_for_yx_guess else None,
             max_initial_shift=max_initial_shift, max_additional_shift=max_additional_shift, max_deviation_rigid=max_deviation_rigid,
-            projection_params=projection_params, precomputed_remaps=xy_remaps, precomputed_mask=mappings_found
+            projection_params=projection_params, precomputed_remaps=xy_remaps, precomputed_mask=mappings_found, after_realigning_planes=after_realigning_planes
         )
 
     # save for next time
@@ -1354,7 +1442,12 @@ def load_or_compute_remaps_for_sessions(
 
     save_file_pattern = tagged_fn_pattern if tagged_fn_pattern and save_mappings_with_grouptag else untagged_fn_pattern
     mapping_save_path = os.path.join(alignment_dir, make_timestamped_filename(save_file_pattern))
-    np.savez(mapping_save_path, xy_remaps=xy_remaps, sess_names=np.array(sess_names))
+    # serialize params from each session to save along with names
+    ser_params = [info.params.serialize_params(stage=cmp.AnalysisStage.MCORR, pretty=False) for info in matching_info]
+
+    np.savez(
+        mapping_save_path, xy_remaps=xy_remaps, sess_names=np.array(sess_names), params=np.array(ser_params),
+        after_realign=np.array(after_realigning_planes))
     return xy_remaps, mapping_save_path
 
 
