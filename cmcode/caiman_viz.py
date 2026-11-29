@@ -1,4 +1,3 @@
-from copy import deepcopy
 from functools import partial
 import logging
 import math
@@ -7,12 +6,8 @@ import time
 from typing import Optional, Union, cast, Callable, Literal, Any, Sequence, Mapping
 
 from bokeh.document import Document
-from bokeh.io import curdoc
-from bokeh.layouts import column, row
-from bokeh.models import (Model, Plot, Column, Row, Slider, CategoricalSlider,
-                          LinearColorMapper, CategoricalColorMapper)
-import bokeh.palettes
-from bokeh.plotting import figure
+from bokeh.layouts import column
+from bokeh.models import Model, Plot, Column, Row
 from bokeh.themes import built_in_themes
 
 import fastplotlib as fpl
@@ -49,8 +44,7 @@ import cmcode
 from cmcode import caiman_analysis as cma, alignment, mcorr
 from cmcode.cnmf_ext import CNMFExt, MetricInfo, clear_cnmf_cache
 from cmcode.cmcustom import my_get_contours, my_plot_contours, compute_matching_performance
-from cmcode.util.footprints import (FootprintsPerPlane, binarize_and_collapse_to_xy,
-                                    map_footprints, maxproj_per_cell, footprint_interpolator_per_cell)
+from cmcode.util.footprints import binarize_and_collapse_to_xy, map_footprints
 from cmcode.util.image import remap_image, shift_image_location, make_merge, BorderSpec, preprocess_proj_for_seed
 from cmcode.util.paths import get_processed_dir
 from cmcode.util.sbx_data import average_raw_frames, find_sess_sbx_files

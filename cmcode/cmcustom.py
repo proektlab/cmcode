@@ -1,15 +1,17 @@
 """Customized versions of caiman functions (visualizations etc.)"""
-from itertools import repeat
+from itertools import repeat, combinations
 import logging
 from typing import cast, Sequence, Union, Literal, Optional
 
 import cv2
+from kap._assignment import k_assignment
 import matplotlib.pyplot as plt
 from matplotlib.axes import Axes
 import numpy as np
 import optype.numpy as onp
 from scipy.ndimage import label
 from scipy.sparse import csc_array, csc_matrix, lil_array, csgraph
+from scipy.spatial.distance import cdist
 from scipy.stats import gamma, norm, loggamma, pearsonr
 from skimage.morphology import remove_small_objects, remove_small_holes, dilation, closing
 
@@ -183,7 +185,7 @@ def my_vis_plot_contours(A, Cn, thr=None, thr_method='max', maxthr=0.2, nrgthr=0
     return coordinates
 
 
-def my_get_contours(A, dims, thr: Optional[float] = None, thr_method: Optional[str] = None):
+def my_get_contours(A, dims, thr: Optional[float] = None, thr_method: Optional[str] = None) -> list[dict]:
     """
     Get contours and flatten the coordinates along x axis if 3D
     threshold defaults to 0.5/max if data is bool (i.e., contour around true pixels)
@@ -504,8 +506,9 @@ def get_loggamma_logsfs(args: tuple[np.ndarray, np.ndarray, float]) -> np.ndarra
 
 
 def distance_masks_per_plane(
-    M_s: Sequence[csc_matrix[np.floating]], cm_s: Sequence[onp.Array2D[np.floating]], max_dist: float,
-    use_comp_per_plane: Sequence[onp.Array2D[np.bool_]], enclosed_thr: Optional[float] = None) -> list[onp.Array2D[np.floating]]:
+    M_s: Sequence[csc_matrix], cm_s: Sequence[onp.Array2D[np.floating]], max_dist: float,
+    use_comp_per_plane: Optional[Sequence[Optional[onp.Array2D[np.bool_]]]] = None,
+    include_distance_in_cost=False) -> list[onp.Array2D[np.floating]]:
     """
     Compute distance matrix based on an intersection over union metric. Matrix are compared in order,
     with matrix i compared with matrix i+1
@@ -523,11 +526,11 @@ def distance_masks_per_plane(
             maximum distance among centroids allowed between components. This corresponds to a distance
             at which two components are surely disjoined
         
-        use_comp_per_plane: sequence of boolean n_planes x n_comp matrices (corresponding to M_s[:-1])
-            whether to include pixels from this plane for each component
+        use_comp_per_plane: optional sequence of boolean n_planes x n_comp matrices (corresponding to M_s[:-1])
+            if provided, whether to include pixels from this plane for each component
 
-        enclosed_thr: float
-            if not None set distance to at most the specified value when ground truth is a subset of inferred
+        include_distance_in_cost: instead of setting cost of cells that are too far apart to 1,
+            set it to (distance / max_dist)
 
     Returns:
         D_s: list of matrix distances
@@ -538,75 +541,66 @@ def distance_masks_per_plane(
     """
     D_s: list[onp.Array2D[np.floating]] = []
 
+    if use_comp_per_plane is None:
+        use_comp_per_plane = [None] * (len(M_s) - 1)
+
     for gt_comp, test_comp, cmgt_comp, cmtest_comp, gt_use_comp in zip(M_s[:-1], M_s[1:], cm_s[:-1], cm_s[1:], use_comp_per_plane):
 
-        # todo : better with a function that calls itself
-        # not to interfere with M_s
-        gt_comp = gt_comp.copy()[:, :]
-        test_comp = test_comp.copy()[:, :]
-
-        n_planes = gt_use_comp.shape[0]
-        assert test_comp.shape[0] % n_planes == 0, "Pixels should be a multiple of # of planes"
-        pix_per_plane = test_comp.shape[0] // n_planes
+        if gt_use_comp is not None:
+            n_planes = gt_use_comp.shape[0]
+            assert test_comp.shape[0] % n_planes == 0, "Pixels should be a multiple of # of planes"
+            pix_per_plane = test_comp.shape[0] // n_planes
+        else:
+            pix_per_plane = None
 
         # the number of components for each
         nb_gt   = gt_comp.shape[-1]
         nb_test = test_comp.shape[-1]
         D = np.ones((nb_gt, nb_test))
 
-        cmgt_comp = np.array(cmgt_comp)
-        cmtest_comp = np.array(cmtest_comp)
+        # compute the Euclidean distances all at once first so we know which pairs to test
+        dists = cdist(cmgt_comp, cmtest_comp)
+        dist_below_threshold = dists < max_dist
 
-        if enclosed_thr is not None:
-            gt_val = gt_comp.T.dot(gt_comp).diagonal()
+        if include_distance_in_cost:
+            D[~dist_below_threshold] = dists[~dist_below_threshold] / max_dist
 
-        for i in range(nb_gt):
-            # for each component of gt
+        for i, test_comp_mask in enumerate(dist_below_threshold):
+            # for each component of gt, compare only to test components that are near enough
+            if ~np.any(test_comp_mask):
+                continue
 
-            # zero out entries in planes we're not using (don't care about changing sparsity structure)
-            test_comp_masked = test_comp.copy()
-            data_planes = test_comp_masked.indices // pix_per_plane
-            zero_inds = ~gt_use_comp[:, i][data_planes]
-            test_comp_masked.data[zero_inds] = 0
+            test_comp_masked = test_comp[:, test_comp_mask]
 
-            k = gt_comp[:, np.repeat(i, nb_test)] + test_comp_masked
-            # k is correlation matrix of this neuron to every other of the test
-            for j in range(nb_test):   # for each components on the tests
-                dist = np.linalg.norm(cmgt_comp[i] - cmtest_comp[j])
-                                       # we compute the distance of this one to the other ones
-                if dist < max_dist:
-                                       # union matrix of the i-th neuron to the jth one
-                    union = k[:, j].sum()
-                                       # we could have used OR for union and AND for intersection while converting
-                                       # the matrice into real boolean before
+            if gt_use_comp is not None and pix_per_plane is not None:
+                # zero out entries in planes we're not using (don't care about changing sparsity structure)
+                data_planes = test_comp_masked.indices // pix_per_plane
+                zero_inds = ~gt_use_comp[:, i][data_planes]
+                test_comp_masked.data[zero_inds] = 0
 
-                    # product of the two elements' matrices
-                    # we multiply the boolean values from the jth omponent to the ith
-                    intersection = np.array(gt_comp[:, i].T.dot(test_comp_masked[:, j]).todense()).squeeze()
+            comp_i_rep = gt_comp[:, np.repeat(i, test_comp_masked.shape[1])]
 
-                    # if we don't have even a union this is pointless
-                    if union > 0:
+            # Do Jaccard with minimum and maximum for intersection and union
+            # to implement weighted Jaccard if values are non-binary
+            unions = np.ravel(comp_i_rep.maximum(test_comp_masked).sum(axis=0))
+            intersections = np.ravel(comp_i_rep.minimum(test_comp_masked).sum(axis=0))
 
-                        # intersection is removed from union since union contains twice the overlapping area
-                        # having the values in this format 0-1 is helpful for the hungarian algorithm that follows
-                        D[i, j] = 1 - 1. * intersection / (union - intersection)
-                        if enclosed_thr is not None and (intersection == gt_val[j] or intersection == gt_val[i]):
-                            D[i, j] = min(D[i, j], 0.5)
-                    else:
-                        D[i, j] = 1.
+            # compute Jaccard distance on pairs with union > 0
+            jac_valid = unions > 0
+            test_comp_mask[test_comp_mask] = jac_valid
+            D[i, test_comp_mask] = 1 - intersections[jac_valid] / unions[jac_valid]
 
-                    if np.isnan(D[i, j]):
-                        raise Exception('Nan value produced. Error in inputs')
-                else:
-                    D[i, j] = 1
+        if np.any(np.isnan(D)):
+            raise Exception('Nan value produced. Error in inputs')
 
         D_s.append(D)
+
     return D_s
 
 
 def get_ROIs_to_merge_w_dilation(
-    A: csc_matrix, C: np.ndarray, dims: tuple[int, int], thr=0.85, dilation=1
-    ) -> tuple[Sequence[onp.Array1D[np.integer]], onp.Array1D[np.floating]]:
+    A: csc_matrix, C: np.ndarray, dims: tuple[int, int], thr=0.85, dilation=1, smooth_sigma=0.,
+    ensure_all_pairwise_corr=True) -> tuple[list[onp.Array1D[np.intp]], onp.Array1D[np.floating]]:
     """
     Find which ROIs to merge, according to a given threshold.
     Returns the list of ROI indices, sorted by correlation (descending), with no limit on number of merges.
@@ -614,6 +608,10 @@ def get_ROIs_to_merge_w_dilation(
     Here, we dilate each component by given # of pixels when computing overlap;
         this helps because the footprints from seed methods are forced to have 0 overlap,
         but if they are right next to each other, dilating by 1 pixel will reveal that.
+    smooth_sigma: amount to gaussian blur before computing correlation
+    ensure_all_pairwise_corr: if true, ensure all ROIs merged are all pairwise correlated
+        above the threshold, even if they are not all pairwise spatially overlapping.
+        If needed, a set of ROIs may be split into parts to satisfy this constraint.
     """
     # tests and initialization
     nr = A.shape[1]
@@ -621,6 +619,12 @@ def get_ROIs_to_merge_w_dilation(
 
     # find graph of overlapping spatial components
     C_corr = lil_array((nr, nr))
+    overlap_mask = lil_array((nr, nr), dtype=bool)  # whether component i overlaps with j (j > i)
+
+    # smooth, if needed
+    if smooth_sigma > 0:
+        C = cv2.GaussianBlur(C, ksize=(0, 1), sigmaX=smooth_sigma, sigmaY=0)
+
     C_64 = C.astype(np.float64, copy=False)  # preserve numpy 1.x promotion
 
     # get structuring element for dilation
@@ -628,9 +632,14 @@ def get_ROIs_to_merge_w_dilation(
 
     for ii in range(nr):
         # dilate component
-        comp_dilated = cv2.dilate(A[:, ii].toarray().reshape(dims, order='F'), selem)
-        overlaps = comp_dilated.reshape((1, -1), order='F') @ A[:, ii+1:]
+        if dilation > 0:
+            comp = cv2.dilate(A[:, ii].toarray().reshape(dims, order='F'), selem)
+        else:
+            comp = A[:, ii].toarray()
+
+        overlaps = comp.reshape((1, -1), order='F') @ A[:, ii+1:]
         overlap_indices = np.flatnonzero(overlaps) + ii + 1
+        overlap_mask[ii, overlap_indices] = 1
 
         if len(overlap_indices) > 0:
             # we check the correlation of the calcium traces for each overlapping components
@@ -641,17 +650,46 @@ def get_ROIs_to_merge_w_dilation(
 
     corr_above_thr = C_corr > thr
     # extract connected components
-    _, connected_comp = csgraph.connected_components(corr_above_thr) # type: ignore
+    n_comps, connected_comp = csgraph.connected_components(corr_above_thr) # type: ignore
 
-    # convert to boolean matrix and only keep those with > 1 cell
-    comps, counts = np.unique_counts(connected_comp)
-    comps_multi = comps[counts > 1]
-    list_conxcomp = connected_comp == comps_multi[:, np.newaxis]  # components x ROIs
+
+    # get total correlation and potentially split components if ensure_all_pairwise_corr is true
+    tot_corrs: list[np.floating] = []
+    # list_conxcomp_refined: list[onp.Array2D[np.bool_]] = []
+    merged_ROIs: list[onp.Array1D[np.intp]] = []
+
+    for k_comp in range(n_comps):
+        comp_inds = np.flatnonzero(connected_comp == k_comp)
+        # skip those that aren't multiple ROIs
+        if comp_inds.size <= 1:
+            continue
+
+        # fill in zeros for any that don't overlap
+        n_rois = len(comp_inds)
+        corrs_flattened = np.zeros((n_rois * (n_rois - 1) // 2, 1, 1))
+
+        for k, (i, j) in enumerate(combinations(comp_inds, 2)):
+            if not overlap_mask[i, j]:
+                corr = pearsonr(C_64[i], C_64[j]).statistic
+            else:
+                corr = C_corr[int(i), int(j)]
+            corrs_flattened[k, :, :] = corr
+        
+        if ensure_all_pairwise_corr and n_rois > 2:
+            # use KAP to find fully connected cliques
+            # set corrs below threshold to -inf
+            corrs_flattened[corrs_flattened < thr] = -np.inf
+            res = k_assignment(list(corrs_flattened), maximize=True, threshold=-1)
+            for clique, tot_corr in zip(res.cliques, res.costs):
+                tot_corrs.append(tot_corr)
+                merged_ROIs.append(comp_inds[[node[0] for node in clique]])
+        else:
+            tot_corrs.append(np.sum(corrs_flattened))
+            merged_ROIs.append(comp_inds)
 
     # sort components by total correlation (highest to lowest)
-    cor = np.array([C_corr[comp_mask, comp_mask].sum() for comp_mask in list_conxcomp])
-    ind = np.argsort(cor)[::-1]
-    merged_ROIs = [np.flatnonzero(list_conxcomp[i, :]) for i in ind]
-    corrs = cor[ind]
+    ind = np.argsort(tot_corrs)[::-1]
+    corrs = np.array(tot_corrs)[ind]
+    merged_ROIs = [merged_ROIs[i] for i in ind]
 
     return merged_ROIs, corrs

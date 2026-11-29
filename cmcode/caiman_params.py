@@ -406,6 +406,7 @@ class CNMFPostprocessParams(StageParams):
     crossplane_merge_thr: Optional[float] = None
     post_merge_within_planes: bool = False  #  whether to also merge within planes in the post-merge step
     post_merge_dilation: int = 0  # pixels of dilation for the post-merge step
+    post_merge_sigma_s: float = 0.  # amount to smooth C, in seconds, when finding components to merge
 
 
 @dataclass(kw_only=True, frozen=True)
@@ -487,8 +488,8 @@ class ParamStruct(BaseModel, revalidate_instances='always', ser_json_inf_nan='co
     
     def get_differing_params(
             self, other: Union['ParamStruct', params.CNMFParams], metadata: dict[str, Any], stage: Optional[AnalysisStage] = None,
-            include_different_toplevel=False, ignore_prereq_stages=False,
-            params_to_exclude: Optional[Container[str]] = None, exclude_quality=True) -> Iterator[str]:
+            include_different_toplevel=False, ignore_prereq_stages=False, exclude_quality=True,
+            params_to_exclude: Optional[Container[str]] = None, extra_params_to_exclude: Container[str] = ()) -> Iterator[str]:
         """
         Return flattened names of params that differ between first and second
         include_different_toplevel: include top-level keys if one is present and the other is not.
@@ -530,7 +531,7 @@ class ParamStruct(BaseModel, revalidate_instances='always', ser_json_inf_nan='co
             second_fields &= stage_fields
 
         for key in first_fields | second_fields:
-            if key in params_to_exclude or (exclude_quality and key == 'quality'):
+            if key in params_to_exclude or key in extra_params_to_exclude or (exclude_quality and key == 'quality'):
                 continue
 
             if (key not in first_fields or key not in second_fields):
@@ -544,7 +545,7 @@ class ParamStruct(BaseModel, revalidate_instances='always', ser_json_inf_nan='co
                 for param, _, _ in val1.get_differing_params(val2):
                     # skip ones that we don't care about
                     param_flat = key + '.' + param
-                    if param_flat in params_to_exclude:
+                    if param_flat in params_to_exclude or param_flat in extra_params_to_exclude:
                         continue
 
                     # ignore rf and only_init if we are using seeded CNMF
@@ -779,11 +780,12 @@ class SessionAnalysisParams(UpToEvalParamStruct):
         return cls.from_cnmf_params(
             conversion=ConversionParams(downsample_factor=downsample_factor, dtype='int16'),  # int16 needed for suite2p_register
             mcorr_extra=McorrParamsExtra(use_suite2p=True),
-            transposition=TranspositionParams(add_to_mov=0, remove_bg_mean=True, highpass_padtype='even', highpass_padlen=2000),
+            transposition=TranspositionParams(highpass_cutoff=0.01, highpass_padtype='even', highpass_padlen=2000),
             cnmf=make_cnmf_params(
                 metadata, ndim=ndim, tif_file=tif_file, snr_type=snr_type, downsample_factor=downsample_factor),
             cnmf_extra=CNMFParamsExtra(seed_params=SeedParams.default(metadata)),
-            cnmf_post=CNMFPostprocessParams(crossplane_merge_thr=0.6, post_merge_within_planes=True, post_merge_dilation=1),
+            cnmf_post=CNMFPostprocessParams(
+                crossplane_merge_thr=0.6, post_merge_within_planes=True, post_merge_dilation=1, post_merge_sigma_s=1.),
             eval_extra=EvalParamsExtra(snr_type=snr_type)
         )
 

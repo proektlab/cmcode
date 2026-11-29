@@ -859,13 +859,13 @@ class GaussianAverageSettings(InterpSettings):
 
 def footprint_interpolator_per_cell(
         footprints: Sequence[FootprintsPerPlane], matchings: Sequence[np.ndarray],
-        borders: Sequence[BorderSpec], interp_settings: InterpSettings, cached=False
-        ) -> tuple[Callable[[int], Callable[[float], np.ndarray]], Sequence[BorderSpec]]:
+        borders: Mapping[int, BorderSpec], interp_settings: InterpSettings, cached=False
+        ) -> tuple[Callable[[int], Callable[[float], np.ndarray]], Mapping[int, BorderSpec]]:
     """
     Make a function that maps cell IDs to Z-axis footprint interpolators, optionally with a cache.
         - footprints: list of FootprintsPerPlane objects (1 per session) that are all mapped to the same session
         - matchings: for each session, the union cell ids that each cell in footprints corresponds to
-        - borders: list of BorderSpec objects (1 per cell) specifying what region of the image to fit each interpolator to
+        - borders: mapping from cell ID to BorderSpec objects specifying what region of the image to fit each interpolator to
         - cached: whether to cache the mapping from cell to interpolator.
         - interp_settings: interpolation settings for the desired interpolator type
 
@@ -880,7 +880,7 @@ def footprint_interpolator_per_cell(
             borders_exp = borders  # no expansion
         case RBFInterpSettings(expansion_pix=expansion_pix):
             interpolator_fn = make_rbf_footprint_interpolator
-            borders_exp = [border.decreased(expansion_pix) for border in borders]
+            borders_exp = {cell_id: border.decreased(expansion_pix) for cell_id, border in borders.items()}
         case GaussianAverageSettings():
             interpolator_fn = make_gaussian_average_interpolator
             borders_exp = borders
@@ -929,6 +929,7 @@ def make_gaussian_average_interpolator(
     """
     Make function to not really interpolate, but just take a Gaussian-weighted average
     of the given footprints along z, with Gaussian centered at the query Z.
+    - sigma: SD of gaussian window to weight footprints by distance from query Z
     """
     footprints = np.asarray(footprints)
 
@@ -936,11 +937,21 @@ def make_gaussian_average_interpolator(
         raise ValueError('Exactly one z value must be provided for each footprint')
 
     zs_arr = np.asarray(zs)
+    min_z = np.min(zs_arr)
+    max_z = np.max(zs_arr)
 
     def averager(query_z: float) -> np.ndarray:
-        # compute Gaussian weights
+        # compute Gaussian weights for average
         norm_dist = (zs_arr - query_z) / sigma
-        wts = np.exp(-0.5 * norm_dist ** 2)  # keep unnormalized, max = 1
+        wts = np.exp(-0.5 * norm_dist ** 2)
+        wts /= sum(wts)
+
+        # then also downweight if the query z is outside of the hull of footprint Zs
+        if not np.isinf(sigma):
+            dist_from_hull = max(query_z - max_z, min_z - query_z, 0)
+            if dist_from_hull > 0:
+                wts *= np.exp(-0.5 * (dist_from_hull / sigma) ** 2)
+
         return np.tensordot(wts, footprints, axes=1)
 
     return averager
@@ -1028,7 +1039,7 @@ def make_smoothing_spline_footprint_interpolator(
     mss_kwargs are passed on to make_smoothing_spline. For example, "lam" controls the smoothness (larger = smoother);
         by default this is estimated automatically.
     min_val, max_val: if not None, clip to these values after interpolating (necessary since it's cubic)
-    The return value of the interpolator matches the shape of the input past the 1st dimension..
+    The return value of the interpolator matches the shape of the input past the 1st dimension.
     """
     footprints = np.asarray(footprints)
     if footprints.shape[0] != len(zs):

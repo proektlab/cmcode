@@ -30,6 +30,7 @@ from scipy import sparse
 
 import caiman as cm
 from caiman.base.movies import get_file_size, load_iter
+from caiman.source_extraction.cnmf import merging
 from caiman.source_extraction.cnmf.params import CNMFParams
 from caiman.utils import sbx_utils
 from caiman.utils.visualization import view_quilt
@@ -1573,7 +1574,9 @@ class SessionAnalysis:
             if load is True:
                 self.invalidate_from_stage(cmp.AnalysisStage.CNMF_POST)
                 raise NoMatchingResultError('CNMF run could not be just loaded; params did not match')
-            elif diff_param in ('cnmf_post.crossplane_merge_thr', 'cnmf_post.post_merge_within_planes', 'cnmf_post.post_merge_dilation'):
+            elif diff_param in (
+                'cnmf_post.crossplane_merge_thr', 'cnmf_post.post_merge_within_planes',
+                'cnmf_post.post_merge_dilation', 'cnmf_post.post_merge_sigma_s'):
                 do_crossplane_merge = True
             elif diff_param.split('.')[0] in cmp.EvalParamStruct.model_fields:
                 redo_eval = True
@@ -1606,11 +1609,7 @@ class SessionAnalysis:
                 else:
                     logging.info(f'Redoing merging with threshold of {self.crossplane_merge_thr}')
 
-                n_merged = self.cnmf_fit.estimates.merge_components_crossplane(
-                    dims=self.plane_size, n_planes=self.metadata['num_planes'], params=self.cnmf_fit.params,
-                    dff_params=self.params.dff, thr=self.crossplane_merge_thr,
-                    include_within_planes=self.params.cnmf_post.post_merge_within_planes,
-                    dilation=self.params.cnmf_post.post_merge_dilation)
+                n_merged = self.do_crossplane_merging(save=False)
 
                 logging.info(f'Merged {n_merged} sets of components')
                 if n_merged > 0:
@@ -1642,63 +1641,107 @@ class SessionAnalysis:
             self.save(save_cnmf=True)
 
 
-    def do_cnmf_gridsearch(self, gridsearch_params: Union[ParamGrid, Sequence[ParamGrid]], wait=True,
-                           backend='local_async') -> list[Waitable]:
+#---------------- INDIVIDUAL POST-PROCESSING STEPS --------------#
+
+
+    def get_ROIs_to_merge_crossplane(
+        self, thr: Optional[float], dilation=1, include_within_planes=True, smooth_sigma=0.,
+        ensure_all_pairwise_corr=True) -> tuple[list[onp.Array1D[np.intp]], onp.Array1D[np.floating]]:
+        """Get just a list of ROIs to merge, including cross-plane. Also returns total correlations."""
+        if self.cnmf_fit is None or (est := self.cnmf_fit.estimates) is None:
+            raise RuntimeError('No CNMF results')
+
+        assert est.C is not None, 'CNMF not run?'
+
+        if thr is None:
+            return [], np.array([])
+
+        # get flattened A
+        A_flat = self.get_xy_footprints(normalize=False, realigned_from_mcorr=True)
+
+        # find which components to merge
+        rois_to_merge, tot_corrs = cmcustom.get_ROIs_to_merge_w_dilation(
+            A_flat, est.C, dims=self.plane_size, thr=thr, dilation=dilation, smooth_sigma=smooth_sigma,
+            ensure_all_pairwise_corr=ensure_all_pairwise_corr)
+
+        if not include_within_planes:
+            # get plane(s) each component occupies
+            A = self.get_footprints(realigned_from_mcorr=False)  # only care about plane
+            plane_pixels = self.plane_size[0] * self.plane_size[1]
+            planes_per_comp = np.zeros((A.shape[1], self.metadata['num_planes']), dtype=bool)
+
+            if est.crossplane_merge_thr_used is None:
+                # we can assume each comp is just in one plane - use the first index
+                nonempty_comps = A.getnnz(axis=0) > 0
+                plane_per_comp = A.indices[A.indptr[:-1]] // plane_pixels
+                planes_per_comp[nonempty_comps, plane_per_comp[nonempty_comps]] = True
+            else:
+                inds, nonempty_comps = A.nonzero()
+                planes = inds // plane_pixels
+                planes_per_comp[nonempty_comps, planes] = True
+
+            # only keep groups that span more than one plane
+            keep_set = np.sum(planes_per_comp, axis=1) > 1
+            rois_to_merge = [group for group, keep_this in zip(rois_to_merge, keep_set) if keep_this]
+            tot_corrs = tot_corrs[keep_set]
+
+        return rois_to_merge, tot_corrs
+
+
+    def do_crossplane_merging(self, save=True) -> int:
         """
-        Test CNMF with every combination of given parameters, using mesmerize-core. This function runs on the local host.
-        Each key of gridsearch_params should be a tuple (group, name) specifying a specific CNMF parameter.
-        Each entry is a list of parameter values to test (can be of length 1 to set value for all runs).
-        Runs on a remote cluster if host is given and matches an entry in host_info.py (e.g. login.tj).
-        To run locally, use 'localhost'.
-        If wait is false, launches grid search process but does not wait for it to finish or validate success.
+        Merge components across planes as if they were in the same plane, by flattening A
+        Returns number of sets that were merged.
+        If any components are merged, the automatic evaluation data is cleared (i.e.,
+            results are invalidated from the EVAL stage), so do_cnmf_evaluation will need to be run.
+        Updated 2026-11-11: Uses Z-projection that is re-aligned (undoing differences
+            in median shifts from motion correction).
+        Returns the number of components that were merged
         """
-        # Make/get a dataframe that will hold results
-        df = self.get_gridsearch_results(allow_create=True)
-        orig_nruns = len(df)
-        procs = gridsearch_analysis.do_cnmf_gridsearch(self, gridsearch_params, backend=backend)
-        if wait:
-            while len(procs) > 0:
-                try:
-                    procs.pop().wait()  # will throw if there is an error
-                except CalledProcessError:  # get more information by reading the batch file
-                    raise gridsearch_analysis.GridsearchError(df, orig_nruns)
-        return procs
+        if self.cnmf_fit is None or (est := self.cnmf_fit.estimates) is None:
+            raise RuntimeError('No CNMF results')
 
+        assert est.C is not None, 'CNMF not run?'
 
-    async def do_cnmf_gridsearch_remote(self, gridsearch_params: Union[ParamGrid, Sequence[ParamGrid]], host: str) -> asyncio.Task[None]:
-        """
-        Same as do_cnmf_gridsearch, but runs asynchronously on a remote host. Returns an asyncio Task that can then be awaited
-        (among other things) in an async environment (note that process is cancelled if not awaited)
-        """
-        # Make/get a dataframe that will hold results
-        df = self.get_gridsearch_results(allow_create=True)
-        orig_nruns = len(df)
+        # get merging parameters
+        thr = self.params.cnmf_post.crossplane_merge_thr
+        dilation = self.params.cnmf_post.post_merge_dilation
+        include_within_planes = self.params.cnmf_post.post_merge_within_planes
+        smooth_sigma = self.params.cnmf_post.post_merge_sigma_s * self.sample_rate  # convert to samples
 
-        host_spec, hostinfo = remoteops.resolve_host(host)
+        # this is a semi-irreversible operation, so check that what we want to do is valid
+        old_thr = est.crossplane_merge_thr_used
+        if old_thr is not None and (thr is None or thr > old_thr):
+            raise RuntimeError(f'Merging cannot be redone with a higher threshold (previously: {old_thr}; requested: {thr}')
+        
+        if est.have_post_merged_within_planes and not include_within_planes:
+            raise RuntimeError('Cannot do only-crossplane merging when merging within planes has been done')
+        
+        if est.dilation_used > dilation:
+            raise RuntimeError(f'Merging cannot be redone with a lower dilation (previously: {est.dilation_used})')
+        
+        if est.sigma_used > smooth_sigma:
+            raise RuntimeError(f'Merging cannot be redone with a lower sigma (previously: {est.sigma_used})')
 
-        # set up the remote computer to call the gridsearch script        
-        self.params_to_search = gridsearch_params
-        self.save(save_cnmf=False)
+        rois_to_merge, tot_corrs = self.get_ROIs_to_merge_crossplane(
+            thr=thr, dilation=dilation, include_within_planes=include_within_planes, smooth_sigma=smooth_sigma)
 
-        args = [hostinfo.lex.quote(self.sess_filename), '--wait']  # need so that submission script waits for all to finish
-        sess_dir = os.path.split(self.sess_filename)[0]
-        log_file = os.path.join(sess_dir, 'gridsearch-%j.out')
-        log_file_norm = paths.normalize_path(log_file, for_host=hostinfo)
-        log_file_esc = hostinfo.lex.quote(log_file_norm)
-        slurm_opts = '--wait --cpus-per-task=1 --output=' + log_file_esc # don't need multiple CPUs to just launch CNMF runs
+        n_merged = len(rois_to_merge)
+        if n_merged > 0:
+            # now merge the original components using manual_merge
+            est.manual_merge(rois_to_merge, params=self.cnmf_fit.params, dff_params=self.params.dff, tot_corrs=tot_corrs)
 
-        task = await remoteops.start_script_on_host('cnmf_gridsearch', args, host=host_spec,
-                                                    slurm_opts=slurm_opts, check=True)
-        async def finish_and_check_gridsearch() -> None:
-            finished_proc = await task
-            if finished_proc.returncode != 0:
-                raise gridsearch_analysis.GridsearchError(df, orig_nruns)
+        # record what operations were done
+        est.crossplane_merge_thr_used = thr
+        est.have_post_merged_within_planes = include_within_planes
+        est.dilation_used = dilation
+        est.sigma_used = smooth_sigma
 
-        return asyncio.create_task(finish_and_check_gridsearch())
+        if save:
+            self.save(save_cnmf=True)
 
-    do_cnmf_gridsearch_remote_sync = remoteops.make_sync(do_cnmf_gridsearch_remote)
-    """Same as do_cnmf_gridsearch, but runs on a remote host (and waits for completion)"""
-    
+        return n_merged
+   
 
     def make_df_over_f(self, recalc=False, save=True):
         """
@@ -1724,9 +1767,6 @@ class SessionAnalysis:
 
         if save:
             self.save(save_cnmf=True, save_analysis=False)  # nothing should have changed in SessionAnalysis
-
-
-    #------------------------- ROI EVALUATION -----------------------------#
 
 
     def do_cnmf_evaluation(self, recalc=False, save=True):
@@ -2439,6 +2479,67 @@ class SessionAnalysis:
                 curr_params = cmp.SessionAnalysisParams.read_from_file(params_path)
                 new_params, _ = curr_params.change_params_and_get_stage_to_invalidate(eval_updates, metadata=self.metadata)
                 new_params.write_params(params_path)
+
+
+    #-------------------------- GRID SEARCH ---------------------------#
+
+
+    def do_cnmf_gridsearch(self, gridsearch_params: Union[ParamGrid, Sequence[ParamGrid]], wait=True,
+                           backend='local_async') -> list[Waitable]:
+        """
+        Test CNMF with every combination of given parameters, using mesmerize-core. This function runs on the local host.
+        Each key of gridsearch_params should be a tuple (group, name) specifying a specific CNMF parameter.
+        Each entry is a list of parameter values to test (can be of length 1 to set value for all runs).
+        Runs on a remote cluster if host is given and matches an entry in host_info.py (e.g. login.tj).
+        To run locally, use 'localhost'.
+        If wait is false, launches grid search process but does not wait for it to finish or validate success.
+        """
+        # Make/get a dataframe that will hold results
+        df = self.get_gridsearch_results(allow_create=True)
+        orig_nruns = len(df)
+        procs = gridsearch_analysis.do_cnmf_gridsearch(self, gridsearch_params, backend=backend)
+        if wait:
+            while len(procs) > 0:
+                try:
+                    procs.pop().wait()  # will throw if there is an error
+                except CalledProcessError:  # get more information by reading the batch file
+                    raise gridsearch_analysis.GridsearchError(df, orig_nruns)
+        return procs
+
+
+    async def do_cnmf_gridsearch_remote(self, gridsearch_params: Union[ParamGrid, Sequence[ParamGrid]], host: str) -> asyncio.Task[None]:
+        """
+        Same as do_cnmf_gridsearch, but runs asynchronously on a remote host. Returns an asyncio Task that can then be awaited
+        (among other things) in an async environment (note that process is cancelled if not awaited)
+        """
+        # Make/get a dataframe that will hold results
+        df = self.get_gridsearch_results(allow_create=True)
+        orig_nruns = len(df)
+
+        host_spec, hostinfo = remoteops.resolve_host(host)
+
+        # set up the remote computer to call the gridsearch script        
+        self.params_to_search = gridsearch_params
+        self.save(save_cnmf=False)
+
+        args = [hostinfo.lex.quote(self.sess_filename), '--wait']  # need so that submission script waits for all to finish
+        sess_dir = os.path.split(self.sess_filename)[0]
+        log_file = os.path.join(sess_dir, 'gridsearch-%j.out')
+        log_file_norm = paths.normalize_path(log_file, for_host=hostinfo)
+        log_file_esc = hostinfo.lex.quote(log_file_norm)
+        slurm_opts = '--wait --cpus-per-task=1 --output=' + log_file_esc # don't need multiple CPUs to just launch CNMF runs
+
+        task = await remoteops.start_script_on_host('cnmf_gridsearch', args, host=host_spec,
+                                                    slurm_opts=slurm_opts, check=True)
+        async def finish_and_check_gridsearch() -> None:
+            finished_proc = await task
+            if finished_proc.returncode != 0:
+                raise gridsearch_analysis.GridsearchError(df, orig_nruns)
+
+        return asyncio.create_task(finish_and_check_gridsearch())
+
+    do_cnmf_gridsearch_remote_sync = remoteops.make_sync(do_cnmf_gridsearch_remote)
+    """Same as do_cnmf_gridsearch, but runs on a remote host (and waits for completion)"""
 
 
     #-------------------------- STRUCTURAL DATA -----------------------#

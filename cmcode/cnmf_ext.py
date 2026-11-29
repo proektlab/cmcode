@@ -3,6 +3,7 @@ from collections.abc import Sequence
 from copy import copy
 from dataclasses import dataclass, asdict
 from functools import lru_cache
+from itertools import repeat
 import logging
 import math
 import os
@@ -18,7 +19,8 @@ import optype.numpy as onp
 from pandas import NA
 from scipy import sparse
 from scipy.interpolate import PchipInterpolator, interp1d
-from caiman.source_extraction.cnmf import cnmf, params, merging
+from caiman.source_extraction.cnmf import cnmf
+from caiman.source_extraction.cnmf.params import CNMFParams
 from caiman.source_extraction.cnmf.utilities import detrend_df_f
 
 from cmcode import alignment, caiman_params as cmp
@@ -60,6 +62,7 @@ class EstimatesExt(cnmf.Estimates):
         self.crossplane_merge_thr_used: Optional[float] = getattr(base_obj, 'crossplane_merge_thr_used', None)
         self.have_post_merged_within_planes: bool = getattr(base_obj, 'have_post_merged_within_planes', False)
         self.dilation_used: int = getattr(base_obj, 'dilation_used', 0)
+        self.sigma_used: float = getattr(base_obj, 'sigma_used', 0.)
     
     def __getattribute__(self, name):
         """defer to estimates object"""
@@ -199,7 +202,7 @@ class EstimatesExt(cnmf.Estimates):
         )
 
     
-    def populate_snr_gamma(self, params: params.CNMFParams, use_loggamma=True, recalc=True, dview=None):
+    def populate_snr_gamma(self, params: CNMFParams, use_loggamma=True, recalc=True, dview=None):
         if recalc or self.snr_gamma_vals is None:
             if self.C is None or self.YrA is None:
                 raise RuntimeError('CNMF not done')
@@ -208,14 +211,14 @@ class EstimatesExt(cnmf.Estimates):
             N = np.ceil(frate * decay_time).astype(int)
             self.snr_gamma_vals = compute_snr_gamma(self.C, self.YrA, use_loggamma=use_loggamma, N=N, dview=dview)
 
-    def evaluate_components(self, imgs: np.ndarray, params: params.CNMFParams, dview=None):
+    def evaluate_components(self, imgs: np.ndarray, params: CNMFParams, dview=None):
         """do normal evaluate_components on base object, then add gamma SNR and re-filter if needed"""
         self.estimates.evaluate_components(imgs, params, dview=dview)
         if self.snr_type == 'gamma':
             self.populate_snr_gamma(params, recalc=True, dview=dview)
             self.filter_components(imgs, params, dview=dview)
     
-    def filter_components(self, imgs: np.ndarray, params: params.CNMFParams, new_dict={}, dview=None):
+    def filter_components(self, imgs: np.ndarray, params: CNMFParams, new_dict={}, dview=None):
         """Overrides Estimates.filter_components to not recompute cnn_preds unless necessary"""
         curr_cnn_preds: Optional[np.ndarray] = self.cnn_preds  # type: ignore
         if curr_cnn_preds is None:
@@ -318,107 +321,53 @@ class EstimatesExt(cnmf.Estimates):
             self.F_dff = interpolate_each_trial(self.F_dff, method=method)
         if self.F_dff_denoised is not None:
             self.F_dff_denoised = interpolate_each_trial(self.F_dff_denoised, method=method)
-    
-    def merge_components_crossplane(
-        self, dims: tuple[int, int], n_planes: int, params: params.CNMFParams, dff_params: cmp.DffParams,
-        thr: Optional[float] = 0.7, include_within_planes=True, dilation=0) -> int:
-        """
-        Merge components across planes as if they were in the same plane, by flattening A
-        Returns number of sets that were merged.
-        """
-        # this is a semi-irreversible operation, so check that what we want to do is valid
-        old_thr = self.crossplane_merge_thr_used
-        if old_thr is not None and (thr is None or thr > old_thr):
-            raise RuntimeError(f'Merging cannot be redone with a higher threshold (previously: {old_thr}; requested: {thr}')
-        
-        if self.have_post_merged_within_planes and not include_within_planes:
-            raise RuntimeError('Cannot do only-crossplane merging when merging within planes has been done')
-        
-        if self.dilation_used > dilation:
-            raise RuntimeError(f'Merging cannot be redone with a lower dilation (previously: {self.dilation_used})')
 
-        if thr is None:
-            return 0
 
-        est = self.estimates
-        assert est.A is not None and self.C is not None and est.R is not None and est.S is not None, 'CNMF not run?'
-        A = est.A
-        if not isinstance(A, sparse.csc_matrix):
-            A = sparse.csc_matrix(A)
-
-        nr_orig = A.shape[1]
-
-        plane_pixels = dims[0] * dims[1]
-        planes_per_comp = np.zeros((nr_orig, n_planes), dtype=bool)
-
-        # this will create duplicate entries if there are already cross-plane components,
-        # but it's fine, they will be summed which is what we want
-        A_flat = sparse.csc_matrix((A.data, A.indices % plane_pixels, A.indptr), shape=(plane_pixels, nr_orig))
-
-        # find which components to merge
-        if dilation == 0:
-            rois_to_merge = merging.get_ROIs_to_merge(A_flat, self.C, thr=thr)[0]
-        else:
-            rois_to_merge = get_ROIs_to_merge_w_dilation(A_flat, self.C, dims=dims, thr=thr, dilation=dilation)[0]
-
-        if not include_within_planes:
-            # get plane(s) each component occupies
-            if old_thr is None:
-                # we can assume each comp is just in one plane - use the first index
-                nonempty_comps = A.getnnz(axis=0) > 0
-                plane_per_comp = A.indices[A.indptr[:-1]] // plane_pixels
-                planes_per_comp[nonempty_comps, plane_per_comp[nonempty_comps]] = True
-            else:
-                inds, nonempty_comps = A.nonzero()
-                planes = inds // plane_pixels
-                planes_per_comp[nonempty_comps, planes] = True
-
-            # only keep groups that span more than one plane
-            rois_to_merge = [group for group in rois_to_merge if np.sum(np.any(planes_per_comp[group], axis=0)) > 1]
-
-        n_to_merge = len(rois_to_merge)
-        if n_to_merge > 0:
-            # now merge the original components using manual_merge
-            self.estimates.manual_merge(rois_to_merge, params=params)
-
-            merged_comps = np.concatenate(rois_to_merge)
-            kept_comps = np.setdiff1d(range(nr_orig), merged_comps).astype(int)
-            new_comps = range(len(kept_comps), len(kept_comps) + len(rois_to_merge))
-            assert self.estimates.C is not None and len(kept_comps) + len(new_comps) == self.estimates.C.shape[0], \
-                'my assumptions are wrong...'
-
-            # invalidate evaluation stuff which will have to be re-run
-            for field in ['SNR_comp', 'r_values', 'cnn_preds', 'idx_components', 'idx_components_bad']:
-                setattr(self.estimates, field, None)
+    def manual_merge(
+        self, components: Sequence[onp.Array1D[np.integer]], params: CNMFParams, dff_params=cmp.DffParams(),
+        tot_corrs: Optional[onp.Array1D[np.floating]] = None):
+        """Merge a given list of components. Extend base Estimates.manual_merge for added fields."""
+        if self.A is None:
+            raise RuntimeError('CNMF not run')
             
-            self.snr_gamma_vals = None
+        index_map = self.estimates.manual_merge(components, params)  # get map of old comps to new comps
+        nr_new = int(np.max(index_map) + 1)
+        is_dropped = index_map == -1
+        vals, counts = np.unique_counts(index_map[~is_dropped])
+        new_comps = vals[counts > 1]
+        is_merged = np.isin(index_map, new_comps)
+        is_kept = ~is_dropped & ~is_merged
 
-            # subset and recompute df/f
-            if self.F_dff is not None:
-                logging.info('Computing df/f of merged components')
-                F_dff_of_new = self.calc_df_over_f(use_residuals=True, roi_subset=new_comps, dff_params=dff_params)
-                self.F_dff = np.concatenate([self.F_dff[kept_comps, :], F_dff_of_new], axis=0)
-                
-            if self.F_dff_denoised is not None:
-                logging.info('Computing denoised df/f of merged components')
-                F_dff_denoised_of_new = self.calc_df_over_f(use_residuals=False, roi_subset=new_comps, dff_params=dff_params)
-                self.F_dff_denoised = np.concatenate([self.F_dff_denoised[kept_comps, :], F_dff_denoised_of_new], axis=0)
+        # invalidate evaluation stuff which will have to be re-run
+        for field in ['SNR_comp', 'r_values', 'cnn_preds', 'idx_components', 'idx_components_bad']:
+            setattr(self.estimates, field, None)
+        
+        self.snr_gamma_vals = None
 
-            # now keep accepted_list and rejected_list, for kept neurons, to avoid duplicating work
-            mapping_mat = np.zeros(nr_orig, dtype=int)
-            mapping_mat[kept_comps] = range(len(kept_comps))
+        # subset and recompute df/f
+        if self.F_dff is not None:
+            logging.info('Computing df/f of merged components')
+            F_dff_new = np.zeros_like(self.F_dff, shape=(nr_new, self.F_dff.shape[1]))
+            F_dff_new[index_map[is_kept]] = self.F_dff[is_kept]
+            F_dff_new[new_comps] = self.calc_df_over_f(use_residuals=True, roi_subset=new_comps.tolist(), dff_params=dff_params)
+            self.F_dff = F_dff_new
+            
+        if self.F_dff_denoised is not None:
+            logging.info('Computing denoised df/f of merged components')
+            F_dff_denoised_new = np.zeros_like(self.F_dff_denoised, shape=(nr_new, self.F_dff_denoised.shape[1]))
+            F_dff_denoised_new[index_map[is_kept]] = self.F_dff_denoised[is_kept]
+            F_dff_denoised_new[new_comps] = self.calc_df_over_f(use_residuals=False, roi_subset=new_comps.tolist(), dff_params=dff_params)
+            self.F_dff_denoised = F_dff_denoised_new
 
-            acc_new = mapping_mat[self.accepted_list]
-            self.accepted_list = acc_new[acc_new != 0]
+        # now keep accepted_list and rejected_list, for kept neurons, to avoid duplicating work
 
-            rej_new = mapping_mat[self.rejected_list]
-            self.rejected_list = rej_new[rej_new != 0]
+        # for accepted only, transfer accepted stats from constituent to merged component
+        acc_new = index_map[self.accepted_list]
+        self.accepted_list = np.setdiff1d(acc_new, -1)
 
-        # record what operations were done
-        self.crossplane_merge_thr_used = thr
-        self.have_post_merged_within_planes = include_within_planes
-        self.dilation_used = dilation
-        return n_to_merge
+        # for rejected, remove both -1 (dropped components) and new components
+        rej_new = index_map[self.rejected_list]
+        self.rejected_list = np.setdiff1d(rej_new, new_comps.tolist() + [-1])
 
 
     def calc_df_over_f(
