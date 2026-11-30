@@ -300,9 +300,9 @@ def get_coms_3d(
     spacings: dict[str, Optional[float]] = {'y': um_per_pixel_y, 'x': um_per_pixel_x}
 
     depths = np.array(depths)
-    # if the planes are uniform, we save the spacing; otherwise just set it to None
+    # if the planes are uniform and pixel/um zeros match, we save the spacing; otherwise just set it to None
     spacings_z = np.diff(depths)
-    if spacings_z.size > 0 and np.all(spacings_z == spacings_z[0]):
+    if spacings_z.size > 0 and depths[0] == 0 and np.all(spacings_z == spacings_z[0]):
         spacings['plane'] = float(spacings_z[0])
     else:
         spacings['plane'] = None
