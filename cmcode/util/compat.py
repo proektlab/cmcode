@@ -17,200 +17,245 @@ from caiman.source_extraction.cnmf.params import CNMFParams
 
 
 def reconstruct_sessdata_obj(sessdata: 'cma.SessionAnalysis', loaded_info: dict[str, Any]):
-    """to be called from the SessionAnalysis constructor with loaded_fields passed in"""
-    _populate_missing_fields(loaded_info)
-    _set_params(sessdata, loaded_info)
-    _set_fields(sessdata, loaded_info)
-    _fix_field_types(sessdata)
-    _fix_tif_field_on_load(sessdata)
-    _fix_mc_field_on_load(sessdata)
-    _fix_cnmf_fields_on_load(sessdata)
+    """
+    To be called from the SessionAnalysis constructor with the unpickled fields passed in.
+    Each step depends on the previous ones:
+    1. Bring loaded_info up to date with the current fields (may move result files on disk)
+    2. Build the params object from loaded_info, removing params-related entries
+    3. Copy the remaining fields to sessdata, then apply fixes that need the full object
+    """
+    _update_loaded_fields(loaded_info)
+    sessdata.params = _params_from_loaded_fields(loaded_info)
+
+    for key, val in loaded_info.items():
+        setattr(sessdata, key, val)
+
+    _fix_mc_result(sessdata)
     _validate_or_write_missing_params_files(sessdata)
 
 
-def _populate_missing_fields(loaded_info: dict[str, Any]):
-    """Set missing fields to what they would have been before these fields were added"""
+# obsolete fields that we don't care about anymore
+# ('gridsearch_batch_path' is now a property that creates the batch file if it doesn't exist)
+_FIELDS_TO_DISCARD = ['structural_sbx_files', 'structural_offset', 'structural_tif_file', 'tag_base', 'tif_file', 'corr_planes',
+                      'cnmf_fit1', 'cnmf_fit1_filename', 'cnmf_fit2', 'image_dir', 'gridsearch_batch_path']
+
+# fields that used to be stored on SessionAnalysis but are now part of SessionAnalysisParams.
+# Only used to build params for sessions saved with cnmf_params; several are now read-only properties.
+_LEGACY_PARAMS_FIELDS = ['odd_row_offset', 'downsample_factor', 'crop', 'odd_row_ndeads', 'highpass_cutoff',
+                         'crossplane_merge_thr', 'seed_params', 'snr_type']
+
+
+def _update_loaded_fields(loaded_info: dict[str, Any]):
+    """
+    Modify loaded_info in place to match the current SessionAnalysis fields: fill in missing fields,
+    discard or rename old ones, normalize paths, and move result files saved before stage subdirectories
+    were introduced. The sections must run in this order.
+    """
+    # 1. Set missing fields to what they would have been before these fields were added
     if 'tag' not in loaded_info:
         loaded_info['tag'] = None
 
     if 'source_sessions' not in loaded_info:
         loaded_info['source_sessions'] = [loaded_info['sess_id']]
 
-    if 'plane_tifs' not in loaded_info:
-        loaded_info['plane_tifs'] = None
+    for field in ['plane_tifs', 'mc_result', 'mmap_file_transposed']:
+        if field not in loaded_info:
+            loaded_info[field] = None
 
-    if 'mc_result' not in loaded_info:
-        loaded_info['mc_result'] = None
-
-    if 'mmap_file_transposed' not in loaded_info:
-        loaded_info['mmap_file_transposed'] = None
-
+    # mmap_file_transposed used to be stored in mc_result.
+    # (This comes before normalizing paths so that it gets normalized as its own field.)
     if (mc_result := loaded_info['mc_result']) is not None and mc_result.mmap_file_transposed is not None:
         if loaded_info['mmap_file_transposed'] is None:
-            loaded_info['mmap_file_transposed'] =  mc_result.mmap_file_transposed
+            loaded_info['mmap_file_transposed'] = mc_result.mmap_file_transposed
         loaded_info['mc_result'] = replace(mc_result, mmap_file_transposed=None)
 
     if 'rec_type' not in loaded_info:
-        if 'data_dir' in loaded_info and loaded_info['data_dir']:
+        if loaded_info.get('data_dir'):
             loaded_info['rec_type'] = os.path.split(os.path.split(loaded_info['data_dir'])[0])[1]
         else:
             loaded_info['rec_type'] = None
 
-def _set_params(sessdata: 'cma.SessionAnalysis', loaded_info: dict[str, Any]):
-    """
-    Find or create SessionAnalysisParams object, then populate with fields
-    ideally, load from JSON file; this is the canonical represenation
-    """
+    # 2. Discard obsolete fields and rename ones that changed
+    for field in _FIELDS_TO_DISCARD:
+        loaded_info.pop(field, None)
 
+    _rename_field(loaded_info, 'frames_per_trial', '_frames_per_trial')  # public name is now a lazy property
+    if isinstance(loaded_info.get('_frames_per_trial'), list):
+        # better to avoid lists for exporting
+        loaded_info['_frames_per_trial'] = np.array(loaded_info['_frames_per_trial'])
+
+    _rename_field(loaded_info, 'cnmf_fit2_filename', 'cnmf_fit_filename')
+
+    # 3. Normalize paths
+    for field in cma.SessionAnalysis.PATH_FIELDS:
+        if field in loaded_info:
+            loaded_info[field] = normalize_path(loaded_info[field])
+
+    # 4. Move result files into their stage subdirectories
+    # Plane TIFs go in the 'conversion' subdir
+    if (plane_tifs := loaded_info['plane_tifs']) is not None:
+        new_plane_tifs = []
+        for plane_tif in plane_tifs:
+            file_dir, filename = os.path.split(plane_tif)
+            if os.path.basename(file_dir) == 'conversion':
+                new_plane_tifs.append(plane_tif)
+                continue
+
+            new_file_dir = os.path.join(file_dir, 'conversion')
+            os.makedirs(new_file_dir, exist_ok=True)
+            new_path = os.path.join(new_file_dir, filename)
+            _move_to_new_location(plane_tif, new_path)
+            new_plane_tifs.append(new_path)
+        loaded_info['plane_tifs'] = new_plane_tifs
+
+    # CNMF results go in the 'cnmf' subdir. Only fits saved directly in the data dir (non-mesmerize runs,
+    # which are deprecated) are moved; for other paths within the data dir, only the path is changed.
+    if (cnmf_fn := loaded_info.get('cnmf_fit_filename')) is not None:
+        data_dir = loaded_info.get('data_dir')
+        if data_dir is None:
+            raise RuntimeError('data_dir is a required field but is missing from the loaded info')
+
+        cnmf_path = Path(cnmf_fn)
+        if cnmf_path.is_relative_to(data_dir) and (rel_path := cnmf_path.relative_to(data_dir)).parts[0] != 'cnmf':
+            new_path = Path(data_dir) / 'cnmf' / rel_path
+            loaded_info['cnmf_fit_filename'] = str(new_path)
+
+            if cnmf_path.parent.resolve() == Path(data_dir).resolve():
+                os.makedirs(new_path.parent, exist_ok=True)
+                _move_to_new_location(cnmf_fn, str(new_path))
+
+
+def _rename_field(loaded_info: dict[str, Any], old_name: str, new_name: str):
+    """Move loaded_info[old_name] to new_name, unless new_name already has a value (other than None)"""
+    if old_name in loaded_info:
+        old_val = loaded_info.pop(old_name)
+        if loaded_info.get(new_name) is None:
+            loaded_info[new_name] = old_val
+
+
+def _move_to_new_location(old_path: str, new_path: str):
+    """
+    Move a result file to its new location if it exists at the old one.
+    If it exists in both places, keep using the file at the new location and issue a warning.
+    """
+    if not os.path.exists(old_path):
+        return
+
+    if os.path.exists(new_path):
+        logging.warning(f'File {os.path.basename(old_path)} exists in both {os.path.dirname(old_path)} and '
+                        f'{os.path.dirname(new_path)}. Using file at new location; consider deleting one of them '
+                        'to avoid confusion.')
+    else:
+        shutil.move(old_path, new_path)
+        logging.info(f'Moved {old_path} to {new_path}')
+
+
+def _params_from_loaded_fields(loaded_info: dict[str, Any]) -> cmp.SessionAnalysisParams:
+    """
+    Find or create the SessionAnalysisParams object for a loaded session. Ideally, load it from the
+    JSON file saved next to the session file; this is the canonical representation.
+    Removes params-related entries (including legacy fields that are now part of params) from loaded_info.
+    Expects loaded_info to have gone through _update_loaded_fields.
+    """
     # pop these out to start with to ensure they are deleted from loaded_info
     params: Optional[cmp.SessionAnalysisParams] = loaded_info.pop('params', None)
     cnmf_params: Optional[CNMFParams] = loaded_info.pop('cnmf_params', None)
     sess_filename: str = loaded_info.pop('sess_filename')
+    legacy = {field: loaded_info.pop(field) for field in _LEGACY_PARAMS_FIELDS if field in loaded_info}
 
     json_filename = os.path.splitext(sess_filename)[0] + '.json'
 
     if os.path.exists(json_filename):
-        sessdata.params = cmp.SessionAnalysisParams.read_from_file(json_filename)
+        return cmp.SessionAnalysisParams.read_from_file(json_filename)
 
-    elif params is not None:
-        sessdata.params = params
+    if params is not None:
+        return params
 
-    elif cnmf_params is not None:       
-        # update other parameters from loaded fields as needed
-        conv_changes = {}
-        for conv_field in ['odd_row_offset', 'downsample_factor', 'crop']:
-            if conv_field in loaded_info:
-                conv_changes[conv_field] = loaded_info.pop(conv_field)
-
-        if 'odd_row_ndeads' in loaded_info:
-            conv_changes['odd_row_ndead'] = loaded_info.pop('odd_row_ndeads')
-        
-        if (rec_type := loaded_info.get('rec_type')) and rec_type in ('learning_ppc_dlx', 'dlx_calibration'):
-            # set channel for structural rec types to 1
-            conv_changes['channel'] = 1
-        
-        conversion = cmp.ConversionParams(**conv_changes)
-
-        # old method was to auto adjust indices only if rigid shifts were used
-        mcorr_extra_changes = {}
-        if loaded_info.get('mc_result') and not cnmf_params.motion['pw_rigid']:
-            mcorr_extra_changes['_indices_are_adjusted'] = True
-        
-        mcorr_extra = cmp.McorrParamsExtra(**mcorr_extra_changes)
-
-        trans_changes = {}
-        if 'highpass_cutoff' in loaded_info:
-            trans_changes['highpass_cutoff'] = loaded_info.pop('highpass_cutoff')
-        
-        transposition = cmp.TranspositionParams(**trans_changes)
-
-        cnmf_extra_changes = {}
-        if 'crossplane_merge_thr' in loaded_info:
-            cnmf_extra_changes['crossplane_merge_thr'] = loaded_info.pop('crossplane_merge_thr')
-
-        # try to infer seed params from the existing seed file, if any
-        if 'cnmf_fit_filename' in loaded_info:
-            sessdata.cnmf_fit_filename = normalize_path(loaded_info.pop('cnmf_fit_filename'))
-        if sessdata.cnmf_fit_filename is not None:
-            # look for Ain... file in same directory (should be mesmerize directory)
-            logging.info('Trying to infer seed params from seed file...')
-            cnmf_run_dir = os.path.split(sessdata.cnmf_fit_filename)[0]
-            matching_files = glob('Ain_*.npy', root_dir=cnmf_run_dir)
-            if len(matching_files) == 1:
-                seed_path = os.path.join(cnmf_run_dir, matching_files[0])
-                cnmf_extra_changes['seed_params'] = cmp.SeedParams.infer_from_seed_path(seed_path)
-                logging.info('Successfully inferred seed params')
-            elif len(matching_files) == 0:
-                logging.info('No seed file found; assuming no seed was used')
-            else:
-                logging.warning('Failed to infer seed params: multiple seed files found')
-        
-        if 'seed_params' not in cnmf_extra_changes and 'seed_params' in loaded_info:
-            # saved seed params take lower precedence. small chance it does not match CNMF results.
-            logging.info('Loading seed params saved in SessionAnalysis object')
-            cnmf_extra_changes['seed_params'] = loaded_info.pop('seed_params')
-        
-        cnmf_extra = cmp.CNMFParamsExtra(**cnmf_extra_changes)
-                
-        eval_extra_changes = {}
-        if 'snr_type' in loaded_info:
-            eval_extra_changes['snr_type'] = loaded_info.pop('snr_type')
-        else:
-            # try to infer from CNMF estimates
-            if 'cnmf_fit_filename' in loaded_info:
-                sessdata.cnmf_fit_filename = normalize_path(loaded_info.pop('cnmf_fit_filename'))
-            if sessdata.cnmf_fit is not None:
-                # set snr type based on whether gamma SNR values are populated
-                snr_type = 'normal' if sessdata.cnmf_fit.estimates.snr_gamma_vals is None else 'gamma'
-                eval_extra_changes['snr_type'] = snr_type
-
-        eval_extra = cmp.EvalParamsExtra(**eval_extra_changes)
-
-        sessdata.params = cmp.SessionAnalysisParams.from_cnmf_params(
-            cnmf=cnmf_params, conversion=conversion, mcorr_extra=mcorr_extra, transposition=transposition, 
-            cnmf_extra=cnmf_extra, eval_extra=eval_extra
-        )
-    else:
+    if cnmf_params is None:
         raise ValueError('Cannot construct SessionAnalysis without params JSON file or either params or cnmf_params field')
 
+    # build params from CNMF params and fields that used to be stored on the object
+    conv_changes = {}
+    for conv_field in ['odd_row_offset', 'downsample_factor', 'crop']:
+        if conv_field in legacy:
+            conv_changes[conv_field] = legacy[conv_field]
 
-def _set_fields(sessdata: 'cma.SessionAnalysis', loaded_info: dict[str, Any]):
+    if 'odd_row_ndeads' in legacy:
+        conv_changes['odd_row_ndead'] = legacy['odd_row_ndeads']
 
-    # obsolete fields that we don't care about anymore
-    fields_to_discard = ['structural_sbx_files', 'structural_offset', 'structural_tif_file', 'tag_base', 'tif_file', 'corr_planes',
-                         'cnmf_fit1', 'cnmf_fit1_filename', 'cnmf_fit2', 'image_dir', 'gridsearch_batch_path']
-    
-    for key, val in loaded_info.items():
-        if key in fields_to_discard:
-            continue
+    if (rec_type := loaded_info.get('rec_type')) and rec_type in ('learning_ppc_dlx', 'dlx_calibration'):
+        # set channel for structural rec types to 1
+        conv_changes['channel'] = 1
 
-        if key in cma.SessionAnalysis.PATH_FIELDS:
-            val = normalize_path(val)
+    conversion = cmp.ConversionParams(**conv_changes)
 
-        if key == 'frames_per_trial':
-            key = '_frames_per_trial'
+    # old method was to auto adjust indices only if rigid shifts were used
+    mcorr_extra_changes = {}
+    if loaded_info.get('mc_result') and not cnmf_params.motion['pw_rigid']:
+        mcorr_extra_changes['_indices_are_adjusted'] = True
 
-        setattr(sessdata, key, val)
+    mcorr_extra = cmp.McorrParamsExtra(**mcorr_extra_changes)
+
+    trans_changes = {}
+    if 'highpass_cutoff' in legacy:
+        trans_changes['highpass_cutoff'] = legacy['highpass_cutoff']
+
+    transposition = cmp.TranspositionParams(**trans_changes)
+
+    cnmf_extra_changes = {}
+
+    # try to infer seed params from the existing seed file, if any
+    cnmf_fit_filename: Optional[str] = loaded_info.get('cnmf_fit_filename')
+    if cnmf_fit_filename is not None:
+        # look for Ain... file in same directory (should be mesmerize directory)
+        logging.info('Trying to infer seed params from seed file...')
+        cnmf_run_dir = os.path.split(cnmf_fit_filename)[0]
+        matching_files = glob('Ain_*.npy', root_dir=cnmf_run_dir)
+        if len(matching_files) == 1:
+            seed_path = os.path.join(cnmf_run_dir, matching_files[0])
+            cnmf_extra_changes['seed_params'] = cmp.SeedParams.infer_from_seed_path(seed_path)
+            logging.info('Successfully inferred seed params')
+        elif len(matching_files) == 0:
+            logging.info('No seed file found; assuming no seed was used')
+        else:
+            logging.warning('Failed to infer seed params: multiple seed files found')
+
+    if 'seed_params' not in cnmf_extra_changes and 'seed_params' in legacy:
+        # saved seed params take lower precedence. small chance it does not match CNMF results.
+        logging.info('Loading seed params saved in SessionAnalysis object')
+        cnmf_extra_changes['seed_params'] = legacy['seed_params']
+
+    cnmf_extra = cmp.CNMFParamsExtra(**cnmf_extra_changes)
+
+    cnmf_post_changes = {}
+    if 'crossplane_merge_thr' in legacy:
+        cnmf_post_changes['crossplane_merge_thr'] = legacy['crossplane_merge_thr']
+
+    cnmf_post = cmp.CNMFPostprocessParams(**cnmf_post_changes)
+
+    eval_extra_changes = {}
+    if 'snr_type' in legacy:
+        eval_extra_changes['snr_type'] = legacy['snr_type']
+    elif cnmf_fit_filename is not None:
+        # try to infer from CNMF estimates
+        cnmf_fit = cma.load_cnmf(cnmf_fit_filename, quiet=True)
+        if cnmf_fit is None:
+            # same as SessionAnalysis.cnmf_fit: CNMF results that can't be loaded are treated as invalidated
+            loaded_info['cnmf_fit_filename'] = None
+        else:
+            # set snr type based on whether gamma SNR values are populated
+            snr_type = 'normal' if cnmf_fit.estimates.snr_gamma_vals is None else 'gamma'
+            eval_extra_changes['snr_type'] = snr_type
+
+    eval_extra = cmp.EvalParamsExtra(**eval_extra_changes)
+
+    return cmp.SessionAnalysisParams.from_cnmf_params(
+        cnmf=cnmf_params, conversion=conversion, mcorr_extra=mcorr_extra, transposition=transposition,
+        cnmf_extra=cnmf_extra, cnmf_post=cnmf_post, eval_extra=eval_extra
+    )
 
 
-def _fix_field_types(sessdata: 'cma.SessionAnalysis'):
-    if isinstance(sessdata._frames_per_trial, list):
-        # better to avoid lists for exporting
-        sessdata._frames_per_trial = np.array(sessdata._frames_per_trial)
-
-
-def _fix_tif_field_on_load(sessdata: 'cma.SessionAnalysis'):
-    plane_tifs = sessdata.plane_tifs
-    if plane_tifs is None:
-        return
-
-    new_plane_tifs = []
-    for plane_tif in plane_tifs:
-        # add subdir of "conversion" to file if it's not present
-        file_dir, filename = os.path.split(plane_tif)
-        _, last_subdir = os.path.split(file_dir)
-        if last_subdir == 'conversion':
-            new_plane_tifs.append(plane_tif)
-            continue
-        
-        new_file_dir = os.path.join(file_dir, 'conversion')
-        os.makedirs(new_file_dir, exist_ok=True)
-
-        new_path = os.path.join(new_file_dir, filename)
-        if os.path.exists(plane_tif):
-            if os.path.exists(new_path):
-                # ambiguous - just use file at new path but issue warning
-                logging.warning(f'Converted file {filename} exists in both old ({file_dir}) and new ({new_file_dir}) locations. '
-                                'Using file at new location; consider deleting one of them to avoid confusion.')
-            else:
-                # move existing file to conversion dir
-                shutil.move(plane_tif, new_path)
-                logging.info(f'Moved {plane_tif} into conversion subdirectory')
-        new_plane_tifs.append(new_path)
-    sessdata.plane_tifs = new_plane_tifs
-
-
-def _fix_mc_field_on_load(sessdata: 'cma.SessionAnalysis'):
+def _fix_mc_result(sessdata: 'cma.SessionAnalysis'):
     """fix motion correction results if necessary (so els holoview can be retrieved)"""
     if sessdata.mc_result is not None:
         updates = {}
@@ -219,50 +264,9 @@ def _fix_mc_field_on_load(sessdata: 'cma.SessionAnalysis'):
         if sessdata.mc_result.motion_params is None:
             # need motion params to reconstruct MotionCorrect object
             updates['motion_params'] = copy(sessdata.params.motion)
-        
+
         if updates:
             sessdata.mc_result = replace(sessdata.mc_result, **updates)
-
-
-def _fix_cnmf_fields_on_load(sessdata: 'cma.SessionAnalysis'):
-    """
-    Does a couple of things:
-    - moves deprecated 'cnmf_fit2_filename' to 'cnmf_fit_filename'
-    - change root data dir to cnmf subdir in cnmf_fit_filename
-    - if the actual CNMF fit file is in the root data dir, moves it to the 'cnmf' subdir
-        (only relevant for non-mesmerize runs, which are deprecated)
-    """
-    if hasattr(sessdata, 'cnmf_fit2_filename'):
-        # only use if we don't have a cnmf_fit_filename to use
-        if not hasattr(sessdata, 'cnmf_fit_filename') or sessdata.cnmf_fit_filename is None:
-            sessdata.cnmf_fit_filename = getattr(sessdata, 'cnmf_fit2_filename')
-        delattr(sessdata, 'cnmf_fit2_filename')            
-
-    for cnmf_path_field in ['cnmf_fit_filename', 'gridsearch_batch_path']:
-        if (old_fn := getattr(sessdata, cnmf_path_field)) is not None:
-            cnmf_filepath = Path(old_fn)
-            if not cnmf_filepath.is_relative_to(sessdata.data_dir):
-                return
-
-            # change path to add cnmf subdir
-            rel_path = cnmf_filepath.relative_to(sessdata.data_dir)
-            if rel_path.parts[0] != 'cnmf':
-                new_fn = Path(sessdata.data_dir) / 'cnmf' / rel_path
-                setattr(sessdata, cnmf_path_field, str(new_fn))
-
-                # move to subdir only if it was in the root data dir
-                if cnmf_filepath.parent.resolve() == Path(sessdata.data_dir).resolve():
-                    os.makedirs(os.path.join(sessdata.data_dir, 'cnmf'), exist_ok=True)
-                    
-                    # move file if it exists
-                    if cnmf_filepath.exists():
-                        if new_fn.exists():
-                            # ambiguous - just use file at new path but issue warning
-                            logging.warning(f'File {cnmf_filepath.name} exists in both root data dir ({sessdata.data_dir}) and cnmf subdir. '
-                                            'Using file at new location; consider deleting one of them to avoid confusion.')
-                        else:
-                            shutil.move(old_fn, str(new_fn))
-                            logging.info(f'Moved {old_fn} into cnmf subdirectory')
 
 
 def _validate_or_write_missing_params_files(sessdata: 'cma.SessionAnalysis'):
