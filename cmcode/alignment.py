@@ -32,7 +32,7 @@ from cmcode.cmcustom import compute_matching_performance, my_com, distance_masks
 from cmcode.util import footprints as footprint_utils
 from cmcode.util.cluster import DViewType
 from cmcode.util.sbx_data import average_raw_frames, find_sess_sbx_files, get_trial_numbers_from_files
-from cmcode.util.image import (BorderSpec, remap_points, remap_points_from_df,
+from cmcode.util.image import (BorderSpec, remap_points_from_df,
                                remap_image, shift_image, calc_weighted_median)
 from cmcode.util.naming import make_sess_name, make_sess_names, split_sess_names, format_sess_name
 from cmcode.util.paths import (get_root_data_dir, get_processed_dir, make_timestamped_filename,
@@ -2630,6 +2630,10 @@ class SessionMappingDataWithWeightedFootprints(SessionMappingData):
 
     def get_flat_footprints_mapped_to_session(
         self, sess_name: str, which_cells: Union[slice, onp.Array1D] = slice(None)) -> sparse.csc_matrix[np.floating]:
+        """
+        Get selected footprints mapped to the session with the given name.
+            which_cells is an index into the cells included in this session (not session cell IDs).
+        """
         try:
             xy_mapping = self.xy_mappings_to_others[sess_name]
         except KeyError:
@@ -2640,7 +2644,10 @@ class SessionMappingDataWithWeightedFootprints(SessionMappingData):
     
     def get_flat_footprints_and_coms_mapped_to_session(
         self, to_sess: Self, which_cells: Union[slice, onp.Array1D] = slice(None)) -> tuple[sparse.csc_matrix[np.floating], ScaledDataFrame]:
-        """Get footprints along with 3D COMs in um, mapped to given session"""
+        """
+        Get footprints along with 3D COMs in um, mapped to given session
+            which_cells is an index into the cells included in this session (not session cell IDs).
+        """
         sess_name = to_sess.sess_name
         try:
             xy_mapping = self.xy_mappings_to_others[sess_name]
@@ -2648,7 +2655,7 @@ class SessionMappingDataWithWeightedFootprints(SessionMappingData):
             raise ValueError(f'No mapping known from session {self.sess_name} to session {sess_name}')
 
         fps = self.get_flat_footprints_mapped_to_session(sess_name, which_cells)
-        coms = remap_points_from_df(self.com.loc[which_cells, :], *xy_mapping)
+        coms = remap_points_from_df(self.com.iloc[which_cells, :], *xy_mapping)
         return fps, coms
 
 
@@ -2706,6 +2713,10 @@ class SessionMappingDataWithWeighted3DFootprints(SessionMappingDataWithWeightedF
     
     def get_flat_footprints_mapped_to_session(
         self, sess_name: str, which_cells: Union[slice, onp.Array1D] = slice(None)) -> sparse.csc_matrix[np.floating]:
+        """
+        Get selected footprints mapped to the session with the given name.
+            which_cells is an index into the cells included in this session (not session cell IDs).
+        """
         mapped_footprints = self.fp_per_plane.select_and_copy(which_cells)
         mapped_footprints.remap(self.xy_mappings_to_others, to_sess=sess_name)
 
@@ -2736,6 +2747,10 @@ class SessionMappingDataWithWeighted3DFootprints(SessionMappingDataWithWeightedF
     
     def get_flat_footprints_and_coms_mapped_to_session(
         self, to_sess: Self, which_cells: Union[slice, onp.Array1D] = slice(None)) -> tuple[sparse.csc_matrix[np.floating], ScaledDataFrame]:
+        """
+        Get footprints along with 3D COMs in um, mapped to given session
+            which_cells is an index into the cells included in this session (not session cell IDs).
+        """
         # first map the footprints, then get the COMs from the unflattened footprints, finally flatten the footprints
         mapped_footprints, coms = self.get_mapped_footprints_and_3d_coms(to_sess, which_cells, binarize=False)
 
@@ -2869,8 +2884,8 @@ class SessionMatcher(Protocol):
         Create new footprints and centers of mass by mapping them from other sessions to to_session_idx
         and combining. Results have n_cells_result cells.
         The index_map has the following form: Each key is an index into self.session_data.
-            Each value is a 2-column matrix with session cell IDs in the first column
-            and index of the result (e.g., union cell ids) in the second column.
+            Each value is a 2-column matrix with indices into the cells included in loaded sesion data
+            in the first column and index of the result (e.g., union cell ids) in the second column.
         """
         ...
 
@@ -3253,15 +3268,15 @@ class FootprintInterpolatingMatcher(SessionMatcher):
                 continue
 
             other_session = self.session_data[other_session_idx]
-            sess_ids = indices[:, 0]
+            sess_inds = indices[:, 0]
             result_inds = indices[:, 1]
 
             # get mapped binarized footprints as well as center of mass for this session
-            mapped_fps, coms = other_session.get_mapped_footprints_and_3d_coms(to_session, sess_ids, binarize=True)
+            mapped_fps, coms = other_session.get_mapped_footprints_and_3d_coms(to_session, sess_inds, binarize=True)
             coms.index = result_inds
 
             # update centers of mass
-            weights = other_session.weights[sess_ids]
+            weights = other_session.weights[sess_inds]
             com_union = cast(ScaledDataFrame, com_union.add(coms * weights[:, np.newaxis], fill_value=0))
             weights_added[result_inds] += weights
 

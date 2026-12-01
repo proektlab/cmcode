@@ -625,7 +625,8 @@ def remap_points_from_df(df: DataFrameType, x_remap: Optional[np.ndarray],
 
         for orig_dtype, col_name, values in zip(orig_dtypes, ['y', 'x'], mapped_vals.T):
             col = ScaledSeries(
-                values, dtype=ScaledPixels(um_per_pixel=orig_dtype.um_per_pixel, dtype=orig_dtype.dtype))
+                values, index=df.index,
+                dtype=ScaledPixels(um_per_pixel=orig_dtype.um_per_pixel, dtype=orig_dtype.dtype))
             if (unit := orig_dtype.unit) is None:
                 raise RuntimeError(f'Inconsistent unit for columns {col_name}')
             setattr(df_mapped, col_name, col.to_unit(unit))
@@ -647,24 +648,26 @@ def preprocess_proj_for_seed(mean_img: onp.Array2D[np.floating], med_w: int = 25
         center_slices = border.slices(plane.shape)
         center_part = plane[center_slices]
         local_med_img = median_filter(center_part, size=med_w)
-        mean_frac_img = center_part / local_med_img
-        mean_frac_img[np.isnan(mean_frac_img)] = 0
+        valid_pix = local_med_img != 0
+        mean_frac_img = np.zeros_like(center_part)
+        mean_frac_img[valid_pix] = center_part[valid_pix] / local_med_img[valid_pix]
         plane_corrected = np.zeros_like(plane)
         plane_corrected[center_slices] = mean_frac_img
         mean_frac_img_planes.append(plane_corrected)
     return np.concatenate(mean_frac_img_planes, axis=1)
 
 
-def calc_weighted_median(data: np.ndarray, weights: np.ndarray, axis=0):
+def calc_weighted_median(data: np.ndarray, weights: onp.Array1D[np.floating], axis=0):
     """See: https://github.com/nudomarinero/wquantiles/blob/master/wquantiles.py"""
     ind_sorted = np.argsort(data, axis=axis)
     data_sorted = np.take_along_axis(data, ind_sorted, axis=axis)
     weights_sorted = weights[ind_sorted]
 
     Sn = np.cumsum(weights_sorted, axis=axis)
-    Pn = (Sn - 0.5 * weights_sorted) / np.take(Sn, -1, axis=axis)
+    Pn = (Sn - 0.5 * weights_sorted) / np.take(Sn, [-1], axis=axis)
 
     # loop to use np.interp on vectors
+    axis = data.ndim + axis if axis < 0 else axis  # deal with negative axes
     Ni, Nj = data.shape[:axis], data.shape[axis+1:]
     res = np.empty(Ni + Nj)
     for ii in np.ndindex(Ni):
