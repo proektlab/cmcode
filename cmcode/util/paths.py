@@ -7,7 +7,7 @@ from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 import re
 from string import Template
 from typing import (Optional, Protocol, Union, Literal, Sequence, Callable, Generic, Generator,
-                    Iterable, TypeVar, ParamSpec, Concatenate, runtime_checkable, overload)
+                    Iterable, TypeVar, ParamSpec, Concatenate, runtime_checkable, overload, assert_type)
 
 import mesmerize_core as mc
 import numpy as np
@@ -27,15 +27,29 @@ def set_root_data_dir(path: Union[str, Path]):
     if path == _root_data_dir:
         return
 
+    if not path.is_absolute():
+        raise ValueError('Root data dir must be an absolute path')
+
     _root_data_dir = path
     
     # also update root dir for mesmerize-core
     mc.set_parent_raw_data_path(path / 'processed')
 
-def get_root_data_dir() -> Path:
+@overload
+def get_root_data_dir(for_host: None = ...) -> Path:
+    ...
+@overload
+def get_root_data_dir(for_host: HostInfo) -> PurePath:
+    ...
+def get_root_data_dir(for_host: Optional[HostInfo] = None) -> PurePath:
     """Get the directory containing all data (above 'raw' and 'processed')"""
     if _root_data_dir is None:
         raise RuntimeError('Root data path has not been set; set using set_root_data_path')
+
+    if for_host is not None:
+        mapped_dir = try_root_map_absolute_path(_root_data_dir, for_host)
+        if mapped_dir is not None:
+            return mapped_dir
     return _root_data_dir
 
 def set_ipyprofile_dir(path: Union[str, Path, None]):
@@ -55,6 +69,16 @@ def set_root_mappings(mappings: Iterable['EquivalentPaths']):
 def get_root_mappings() -> Iterable['EquivalentPaths']:
     return _root_mappings
 
+def try_root_map_absolute_path(path: Union[str, PurePath], for_host: Optional[HostInfo] = None) -> Optional[PurePath]:
+    """
+    Try mapping the given path to the given host (or localhost) using current root mappings
+    If it is not relative to to any of the roots, return None.
+    """
+    root_mappings = get_root_mappings()
+    for root_mapping in root_mappings:
+        if (mapped_path := root_mapping.try_map_path_to_host(path, for_host)) is not None:
+            return mapped_path
+
 def set_caiman_data_dir(path: Union[str, Path, None]):
     curr_data_dir = os.environ.get('CAIMAN_DATA')
     curr_path = None if curr_data_dir is None else Path(curr_data_dir)
@@ -72,7 +96,10 @@ def set_caiman_data_dir(path: Union[str, Path, None]):
 
 
 Self = TypeVar('Self')
-class EquivalentPaths:
+class EquivalentPaths(Protocol):
+    windows_paths: list[PureWindowsPath]
+    posix_paths: list[PurePosixPath]
+
     """
     Represents a set of absolute paths that should be treated as equivalent,
     along with an arbitrary function from HostInfo to path to use for that host.
@@ -80,8 +107,8 @@ class EquivalentPaths:
     """
     def __init__(self, windows_paths: Iterable[Union[str, PureWindowsPath]] = (),
                  posix_paths: Iterable[Union[str, PurePosixPath]] = ()):
-        self.windows_paths: list[PureWindowsPath] = []
-        self.posix_paths: list[PurePosixPath] = []
+        self.windows_paths = []
+        self.posix_paths = []
 
         for path_or_str in windows_paths:
             path = PureWindowsPath(path_or_str)
@@ -184,7 +211,10 @@ class EquivalentPathsByPlatform(EquivalentPaths):
 # the below is some code that allows applying a couple functions robustly to paths or objects that contain paths 
 PathMappable = Union[None, str, PurePath, np.bytes_, 'CustomPathMappable', list['PathMappable']]
 P = ParamSpec('P')
-class PathMapper(Generic[P], Protocol):
+PM = TypeVar('PM', bound=PathMappable)
+N = TypeVar('N', bound='CustomPathMappable')
+
+class PathMapper(Protocol[P]):
     """Function that can normalize a path or Sequence of paths"""
     @overload
     def __call__(self, obj: None, *args: P.args, **kwargs: P.kwargs) -> None: ...
@@ -195,11 +225,9 @@ class PathMapper(Generic[P], Protocol):
     @overload
     def __call__(self, obj: PurePath, *args: P.args, **kwargs: P.kwargs) -> PurePath: ...
 
-    PM = TypeVar('PM', bound=PathMappable)
     @overload
     def __call__(self, obj: list[PM], *args: P.args, **kwargs: P.kwargs) -> list[PM]: ...
 
-    N = TypeVar('N', bound='CustomPathMappable')
     @overload
     def __call__(self, obj: N, *args: P.args, **kwargs: P.kwargs) -> N: ...
 
@@ -220,27 +248,42 @@ def accept_any_path_mappable(wrapped_fn: Callable[Concatenate[Union[str, PurePat
     another string to one that also handles None and nested lists of items
     that may themselves be None or lists.
     """
-    class MapperWrapper(PathMapper[P]):
-        def __call__(self, obj: PathMappable, *args: P.args, **kwargs: P.kwargs) -> PathMappable:
-            if obj is None:
-                return None
-            
-            if isinstance(obj, list):
-                return [self(p, *args, **kwargs) for p in obj]
-            
-            if isinstance(obj, np.bytes_):
-                # convert to str first
-                obj = obj.decode('utf-8')
-            
-            if isinstance(obj, str):
-                return str(wrapped_fn(obj, *args, **kwargs))
+    @overload
+    def wrapper(obj: None, *args: P.args, **kwargs: P.kwargs) -> None: ...
 
-            if isinstance(obj, PurePath):
-                return wrapped_fn(obj, *args, **kwargs)
-            
-            else:  # CustomNormalizable
-                return obj.apply_path_mapper(self, *args, **kwargs)
-    return MapperWrapper()
+    @overload
+    def wrapper(obj: Union[str, np.bytes_], *args: P.args, **kwargs: P.kwargs) -> str: ...
+
+    @overload
+    def wrapper(obj: PurePath, *args: P.args, **kwargs: P.kwargs) -> PurePath: ...
+
+    @overload
+    def wrapper(obj: list[PM], *args: P.args, **kwargs: P.kwargs) -> list[PM]: ...
+
+    @overload
+    def wrapper(obj: N, *args: P.args, **kwargs: P.kwargs) -> N: ...
+
+    def wrapper(obj: PathMappable, *args: P.args, **kwargs: P.kwargs) -> PathMappable:
+        if obj is None:
+            return None
+
+        if isinstance(obj, CustomPathMappable):
+            return obj.apply_path_mapper(wrapper, *args, **kwargs)
+        
+        if isinstance(obj, list):
+            return [wrapper(p, *args, **kwargs) for p in obj]
+        
+        if isinstance(obj, np.bytes_):
+            # convert to str first
+            obj = obj.decode('utf-8')
+        
+        if isinstance(obj, str):
+            return str(wrapped_fn(obj, *args, **kwargs))
+
+        if isinstance(obj, PurePath):
+            return wrapped_fn(obj, *args, **kwargs)            
+    
+    return wrapper
 
 
 @accept_any_path_mappable
@@ -248,10 +291,9 @@ def normalize_path(path: Union[str, PurePath], for_host: Optional[HostInfo] = No
     """Convert given path to work on given host, or localhost if for_host is None"""
     # if absolute, try mapping according to root_mappings
     if isinstance(path, str) or path.is_absolute():
-        root_mappings = get_root_mappings()
-        for root_mapping in root_mappings:
-            if (mapped_path := root_mapping.try_map_path_to_host(path, for_host)) is not None:
-                return mapped_path
+        mapped_path = try_root_map_absolute_path(path, for_host)
+        if mapped_path is not None:
+            return mapped_path
     
     #  otherwise just convert to platform and make relative paths branch from the root data dir
     if for_host is None:
@@ -260,8 +302,8 @@ def normalize_path(path: Union[str, PurePath], for_host: Optional[HostInfo] = No
         platform_path = PureWindowsPath(path)
     else:
         platform_path = PurePosixPath(path)
-    
-    return get_root_data_dir() / platform_path
+
+    return get_root_data_dir(for_host=for_host) / platform_path
 
 
 @accept_any_path_mappable
@@ -301,6 +343,16 @@ class PctTemplate(Template):
     delimiter = '%'
     idpattern = r'(?a:[a-z][a-z0-9]*)'  # don't allow underscores as part of identifiers
 
+    def __init__(self, template: str, escape_for_re=False):
+        """If escape_for_re is true, escape parts that are not identifiers"""
+        if escape_for_re:
+            # regex to capture identifiers with the leading delimiter
+            re_id = f'({self.delimiter}(?:\\{{{self.idpattern}\\}}|{self.idpattern}))'
+            split_parts = re.split(re_id, template)
+            template = ''.join([re.escape(part) if i % 2 == 0 else part for i, part in enumerate(split_parts)])
+
+        super().__init__(template)
+
 
 def make_timestamped_filename(file_pattern: str) -> str:
     """
@@ -318,9 +370,8 @@ def get_all_timestamped_files(parent_dir: Union[str, Path], file_pattern: str) -
     sorted from newest to oldest timestamp.
         - file_pattern: string with "%dt" or "%{dt}" where the date should go.
     """
-    file_pattern_escaped = re.escape(file_pattern)
     dt_re = r'(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)'
-    file_re = PctTemplate(file_pattern_escaped).substitute({'dt': dt_re}) + '$'
+    file_re = PctTemplate(file_pattern, escape_for_re=True).substitute({'dt': dt_re}) + '$'
 
     # find files in the dir that match and sort by date
     try:
@@ -365,9 +416,11 @@ def linked_timestamped_path(path: str) -> Generator[str, None, None]:
     """
     link_path = add_timestamp_to_path(path)
     os.link(src=path, dst=link_path)
-    yield link_path
-
+    
     try:
-        os.unlink(link_path)
-    except PermissionError:  # for Windows
-        pass
+        yield link_path
+    finally:
+        try:
+            os.unlink(link_path)
+        except PermissionError:  # for Windows
+            pass
