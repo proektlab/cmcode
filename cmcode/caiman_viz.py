@@ -2,8 +2,10 @@ from functools import partial
 import logging
 import math
 import os
+import sys
 import time
-from typing import Optional, Union, cast, Callable, Literal, Any, Sequence, Mapping
+from typing import Optional, Union, cast, Literal, Any
+from collections.abc import Callable, Sequence, Mapping
 
 from bokeh.document import Document
 from bokeh.layouts import column
@@ -90,8 +92,9 @@ class ButtonWithFeedback(HBox):
         for callback in self.click_handlers.callbacks:
             try:
                 callback(obj)
-            except Exception:
+            except Exception as e:
                 # show X and directions to look at console
+                print(e, file=sys.stderr)
                 self.feedback.clear_output()
                 with self.feedback:
                     display(self.failed)
@@ -247,7 +250,7 @@ class MetricHistogram:
         self.histcounts: dict[int, tuple[Optional[np.ndarray], Optional[np.ndarray]]] = {}
 
     def get_histogram(self, stream: MetricStream) -> hv.DynamicMap:
-        return hv.DynamicMap(self._build_histogram, streams=[stream]).opts(hv.opts.Histogram(framewise=True)) # type: ignore
+        return hv.DynamicMap(self._build_histogram, streams=[stream]).opts(hv.opts.Histogram(framewise=True))
 
     def _build_histogram(self, curr_row: int, cell_id: int, use_cnn: bool, **float_metrics: float) -> hv.Overlay:
         """Make histogram. Takes parameters from a MetricStream."""
@@ -286,7 +289,7 @@ class MetricHistogram:
         min_line = hv.VLine(min_thresh).opts(color='red' if enabled else 'gray', line_dash='dashed')
         max_line = hv.VLine(accept_thresh).opts(color='green' if enabled else 'gray', line_dash='dashed')
         cell_line = hv.VLine(np.clip(cell_val, edges[0], edges[-1])).opts(color='white', line_width=4)
-        return (histogram * min_line * max_line * cell_line).opts(  # type: ignore
+        return (histogram * min_line * max_line * cell_line).opts(  
                 width=300, xlim=(edges[0], edges[-1]), ylim=(0, np.max(freqs) * 1.1 + 1), active_tools=[])
 
 
@@ -509,7 +512,7 @@ class CNMFVizWideContainer(CNMFVizContainer):
         self._lut_sync_groups: list[tuple[Any, list[Any]]] = []
 
         if image_widget_kwargs is None:
-            image_widget_kwargs = dict()
+            image_widget_kwargs = {}
         else:
             image_widget_kwargs = dict(image_widget_kwargs)  # avoid modifying caller's dict
 
@@ -542,7 +545,7 @@ class CNMFVizWideContainer(CNMFVizContainer):
             }
 
         if 'grid_plot_kwargs' not in image_widget_kwargs:
-            image_widget_kwargs['grid_plot_kwargs'] = dict()
+            image_widget_kwargs['grid_plot_kwargs'] = {}
             
         if 'size' not in image_widget_kwargs['grid_plot_kwargs']:
             image_widget_kwargs['grid_plot_kwargs']['size'] = (300 * n_planes, 450 * n_images)
@@ -680,7 +683,7 @@ class CNMFVizWideContainer(CNMFVizContainer):
             self._widget = VBox([self._top_widget, self._middle_widget, self._tab_contours_eval])
             return self._widget
         else:
-            raise EnvironmentError(
+            raise OSError(
                 "No available output context. Make sure you're running in jupyterlab or using %gui qt"
             )
             
@@ -826,9 +829,9 @@ class CNMFVizWideContainer(CNMFVizContainer):
 
         for subplot in subplots:
             col = subplot.position[1]
-            setattr(subplot, 'get_rect', make_get_rect(subplot, col, anchor_right=False))
+            subplot.get_rect = make_get_rect(subplot, col, anchor_right=False)
             for dock_position, dock in subplot.docks.items():
-                setattr(dock, 'get_rect', make_get_rect(dock, col, anchor_right=dock_position == 'right'))
+                dock.get_rect = make_get_rect(dock, col, anchor_right=dock_position == 'right')
 
         for subplot in subplots:
             subplot.set_viewport_rect()
@@ -987,7 +990,7 @@ class CNMFVizWideContainer(CNMFVizContainer):
         for subplot in self._image_widget.gridplot:
             # show_object also accepts a bounding sphere (x, y, z, r), though not annotated as such
             subplot.camera.show_object(
-                (center[0], center[1], 0., radius),  # type: ignore
+                (center[0], center[1], 0., radius),
                 scale=self.zoom_components_scale.value
             )
     
@@ -1048,13 +1051,15 @@ class CNMFVizWideContainer(CNMFVizContainer):
 
         return mapping
 
-    def _ipywidget_set_component_colors(self, change: dict):
+    def _ipywidget_set_component_colors(self, *args):
         """Override handler to bypass set_component_colors for visibility settings"""
+        assert len(args) >= 1
+        change: dict = args[0]
         obj = change['owner']
         if obj in (self._spinbox_alpha_invisible_contours, self._radio_visible_components):
             self._set_component_visibility_allplots(change)
         else:
-            super()._ipywidget_set_component_colors(change)
+            super()._ipywidget_set_component_colors(*args)
 
     
     def set_component_colors(self, metric: Union[str, np.ndarray], cmap: Optional[str] = None):
@@ -1071,7 +1076,7 @@ class CNMFVizWideContainer(CNMFVizContainer):
             # color bright blue/red if manually accepted/rejected
             # Using "Paired" colormap: 0 = auto accept, 4 = auto reject, 1 = manual accept, 5 = manual reject
             est = self._cnmf_obj_ext.estimates
-            n_contours = len(self._image_widget.gridplot[0, 0]["contours"])  # type: ignore
+            n_contours = len(self._image_widget.gridplot[0, 0]["contours"])  
             classifier = np.zeros(n_contours, dtype=int)
             classifier[est.idx_components_bad_eval] = 4
             classifier[est.accepted_list] = 1
@@ -1100,23 +1105,23 @@ class CNMFVizWideContainer(CNMFVizContainer):
         elif metric == 'snr_comps':
             classifier = self._cnmf_obj.estimates.SNR_comp
             super().set_component_colors(remove_nonfinite(classifier),
-                                         cmap)  # type: ignore
+                                         cmap)  
         elif metric == 'snr_comps_log':
             classifier = self._cnmf_obj.estimates.SNR_comp
             classifier = remove_nonfinite(classifier)
             classifier[classifier <= 0] = min(classifier[classifier > 0])
             super().set_component_colors(np.log10(classifier),
-                                         cmap)  # type: ignore
+                                         cmap)  
         elif metric == 'r_values':
             classifier = self._cnmf_obj.estimates.r_values
             super().set_component_colors(remove_nonfinite(classifier),
-                                         cmap)  # type: ignore
+                                         cmap)  
         elif metric == 'cnn_preds':
             classifier = self._cnmf_obj.estimates.cnn_preds
             super().set_component_colors(remove_nonfinite(classifier),
-                                         cmap)  # type: ignore
+                                         cmap)  
         else:
-            super().set_component_colors(metric, cmap)  # type: ignore
+            super().set_component_colors(metric, cmap)  
 
     
     def _set_component_visibility_allplots(self, *_args):
@@ -1160,7 +1165,7 @@ class CNMFVizWideContainer(CNMFVizContainer):
             hist_obj = MetricHistogram(metric_name, self, n_bins=n_bins)
             hist_objs.append(hist_obj)
             hists.append(hist_obj.get_histogram(self._metric_stream))
-        layout: hv.Layout = hv.Layout(hists).opts(shared_axes=False)  # type: ignore
+        layout: hv.Layout = hv.Layout(hists).opts(shared_axes=False)  
         return hist_objs, layout
 
 
@@ -1184,7 +1189,7 @@ class CNMFVizWideContainer(CNMFVizContainer):
                 dff_plots.append(hv.Text(0.5, 0.5, dff_str + " is not available").opts(width=900))
             return hv.Overlay(dff_plots).opts(width=900)
 
-        return hv.DynamicMap(dff_plot, streams=[self._metric_stream]) # type: ignore
+        return hv.DynamicMap(dff_plot, streams=[self._metric_stream]) 
 
     def set_component_index(self, index):
         super().set_component_index(index)
@@ -1202,10 +1207,7 @@ class CNMFVizWideContainer(CNMFVizContainer):
 class CNMFDataFrameVizWideExtension(CNMFDataFrameVizExtension):
     """Adds viz_wide to the cnmf DataFrame accessor"""
     def viz_wide(self, *args, **kwargs):
-        container = CNMFVizWideContainer(
-            dataframe=self._dataframe,
-            *args, **kwargs
-        )
+        container = CNMFVizWideContainer(*args, dataframe=self._dataframe, **kwargs)
         return container
 
 
@@ -1340,19 +1342,19 @@ def make_shifts_plot(mc_result: 'mcorr.MCResult'):
     planes = shifts_data.dimension_values('plane', expanded=False)
     for dim in dims:
         for plane in planes:
-            this_shifts = shifts_data.select(dim=dim, plane=plane).reindex(kdims=['frame']) # type: ignore
+            this_shifts = shifts_data.select(dim=dim, plane=plane).reindex(kdims=['frame']) 
             vdims = this_shifts.dimensions('value')
 
             # compute ylims in advance
-            shift_range: tuple[np.floating, np.floating] = this_shifts.range('shift')  # type: ignore
+            shift_range: tuple[np.floating, np.floating] = this_shifts.range('shift')  
             ymin = shift_range[0]
             ymax = shift_range[1]
 
             for minmax_vdim in ['minshift', 'maxshift']:
                 if minmax_vdim in vdims:
                     minmax_shift_range = this_shifts.range(minmax_vdim)
-                    ymin = min(ymin, minmax_shift_range[0])  # type: ignore
-                    ymax = max(ymax, minmax_shift_range[1])  # type: ignore
+                    ymin = min(ymin, minmax_shift_range[0])  
+                    ymax = max(ymax, minmax_shift_range[1])  
             
             ylim_range = ymax - ymin
             extra = max(ylim_range * 0.1, 0.5)
@@ -1360,13 +1362,13 @@ def make_shifts_plot(mc_result: 'mcorr.MCResult'):
 
             shift_plot = rasterize(
                 element=this_shifts.to(hv.Curve, 'frame', 'shift').opts(ylim=ylims), line_width=3, pixel_ratio=3
-                ).opts(alpha=0.7)  # type: ignore
+                ).opts(alpha=0.7)  
 
             if 'lower' in vdims and 'upper' in vdims:
                 # overlay with spread showing min and max shift
                 range_area = rasterize(
                     element=this_shifts.to(hv.Spread, 'frame', ['shift', 'lower', 'upper']).opts(ylim=ylims)
-                ).opts(alpha=0.45)  # type: ignore
+                ).opts(alpha=0.45)  
 
                 shift_plot = shift_plot * range_area
             
@@ -1403,7 +1405,7 @@ def make_els_shift_quiver_plot(mc_result: 'mcorr.MCResult', scale=20, mean=False
         # average shifts before taking angle
         shifts_els_data = shifts_els_data.reduce(frame=np.mean)
 
-    shifts_els_mag_and_angle = cast(hv.Dataset, patch_shift_mag_and_angle(shifts_els_data))  # type: ignore
+    shifts_els_mag_and_angle = cast(hv.Dataset, patch_shift_mag_and_angle(shifts_els_data))  
 
     def make_quiver_plot(data):
         holomap_over_planes = data.reindex().to(hv.VectorField, 
@@ -1483,7 +1485,7 @@ def view_plane_mcorr_pcs(tPC: onp.Array2D[np.floating], regPC: Array4D[np.floati
                 cmap='bwr', symmetric=True, tools=preferred_bokeh_tools,
                 xaxis='bare', yaxis='bare', aspect=1.)
 
-        return temporal_plot + spatial_plot  # type: ignore
+        return temporal_plot + spatial_plot  
     return hv.DynamicMap(make_plot, kdims=['PC']).opts(framewise=True).redim.values(PC=range(n_pcs))
 
 
@@ -1504,10 +1506,10 @@ def view_mcorr_pcs(pc_metrics: Sequence[tuple[onp.Array2D[np.floating], Array4D[
 
 def make_template_registration_gridplot(
         mouse_id: Union[str, int], sess_ids: Sequence[Union[str, int]], 
-        registration_info: Union[None, np.ndarray, Sequence[np.ndarray], ScaledDataFrame, Sequence[ScaledDataFrame]],
-        tags: Union[None, Sequence[Optional[str]]] = None, rec_type='learning_ppc',
+        registration_info: Union[np.ndarray, Sequence[np.ndarray], ScaledDataFrame, Sequence[ScaledDataFrame], None],
+        tags: Union[Sequence[Optional[str]], None] = None, rec_type='learning_ppc',
         projection_params: Optional[Union[str, dict]] = None, from_color='m', to_color='g',
-        planewise=False, after_realigning_planes=True, plane: Union[None, int, Sequence[int]] = None, n_cols: Optional[int] = None):
+        planewise=False, after_realigning_planes=True, plane: Union[int, Sequence[int], None] = None, n_cols: Optional[int] = None):
     """
     Make a grid of Z-max or planewise merge images after registration between all pairs of given sessions.
     
@@ -1586,7 +1588,7 @@ def make_template_registration_gridplot(
         registration_info = registration_info[plane:plane+1]
 
     # make each plot
-    with mplstyle.context('dark_background'):  # type: ignore
+    with mplstyle.context('dark_background'):  
         n_sess = len(sess_ids)
         if n_cols is None:
             fig, axss = plt.subplots(n_sess, n_sess, sharex=True, sharey=True, squeeze=False)
@@ -1605,7 +1607,7 @@ def make_template_registration_gridplot(
                               vmax=float(np.percentile(from_maxproj, 99.7)))
                     ax.set_title(f'Session {sess_ids[kFrom]}{tags[kFrom] or ""}')
                 else:
-                    def map_plane(plane: np.ndarray, reg_info: Union[np.ndarray, ScaledDataFrame, None]) -> np.ndarray:
+                    def map_plane(plane: np.ndarray, reg_info: Union[np.ndarray, ScaledDataFrame, None], kFrom=kFrom, kTo=kTo) -> np.ndarray:
                         if isinstance(reg_info, np.ndarray):
                             x_remap, y_remap = reg_info[kFrom, kTo if kTo < kFrom else kTo-1]
                             return remap_image(plane, x_remap=x_remap, y_remap=y_remap)
@@ -1882,7 +1884,7 @@ def make_registration_plot_mpl(images: list[np.ndarray],
     elif plot_labels is True:
         plot_labels = np.arange(len(matched1))
 
-    with mplstyle.context('dark_background'):  # type: ignore
+    with mplstyle.context('dark_background'):  
         fig, axs = plt.subplots(2, 2, sharex=sharexy, sharey=sharexy)
         # top plots
         for ax, clims, image, coords, matched, unmatched, contour_color, title, lws in zip(
@@ -2061,7 +2063,7 @@ def check_session_alignment(align_results: dict, first_session_to_view: Union[in
         xy_remap_path = os.path.join(get_processed_dir(mouse_id, rec_type=rec_type), 'alignment', xy_remap_file)
         try:
             b_found, xy_mappings = alignment.load_remaps_allpairs(xy_remap_path, [sess2_name, sess1_name])
-        except FileNotFoundError as e:
+        except FileNotFoundError:
             logging.warning('Saved X/Y mappings file was not found; looking for other compatible mappings...')
         else:
             if not all(b_found):
@@ -2166,10 +2168,10 @@ def check_session_alignment(align_results: dict, first_session_to_view: Union[in
         elif isinstance(kplane, slice):
             if kplane.step is not None and kplane.step != 1:
                 raise NotImplementedError('k_plane range with gaps not supported')
-            start = kplane.start if kplane.start else 0
+            start = kplane.start or 0
             if start < 0:
                 start = num_planes + start
-            stop = kplane.stop if kplane.stop else num_planes
+            stop = kplane.stop or num_planes
             if stop < 0:
                 stop = num_planes + stop
             return slice(plane_width * start, plane_width * stop)
@@ -2286,7 +2288,7 @@ def make_alignment_plot(mouse_id, rec_type, channel, sessions, n_cols=7):
     images = []
     names = []
     for sess_id in sessions:
-        sbx_files, _ = find_sess_sbx_files(mouse_id, sess_id, rec_type=rec_type, remove_ext=True)
+        sbx_files = find_sess_sbx_files(mouse_id, sess_id, rec_type=rec_type, remove_ext=True)[0]
         if len(sbx_files) == 0:
             continue
         mean_image = average_raw_frames(sbx_files, channel=channel, frames=slice(0, 30), dview=cma.cluster.dview)
@@ -2302,7 +2304,7 @@ def make_alignment_plot(mouse_id, rec_type, channel, sessions, n_cols=7):
     widgets = []
     for k_plane, plane_images in enumerate(images):
         widgets.append(HTML(f'<h1>Plane {k_plane}</h1>'))
-        grid = fpl.GridPlot((n_rows, n_cols), size=(320 * n_cols, 255 * n_rows), controller_ids='sync')  # type: ignore
+        grid = fpl.GridPlot((n_rows, n_cols), size=(320 * n_cols, 255 * n_rows), controller_ids='sync')  
         for image, subplot, name in zip(plane_images, grid, names):
             subplot.name = name
             subplot.add_image(image, cmap='viridis')
@@ -2335,13 +2337,13 @@ def make_plots_taller(plots: VBox, new_max_height = 3000):
 def plot_background_components(f: np.ndarray, b: np.ndarray, dims: tuple[int, int]):
     n_comps = len(f)
 
-    with mplstyle.context('dark_background'):  # type: ignore
+    with mplstyle.context('dark_background'):  
         fig = plt.figure(figsize=(20, 4.5 * n_comps))
         gs = fig.add_gridspec(n_comps, 2)
         first_im_ax = None
         first_t_ax = None
 
-        for i, (comp_s, comp_t) in enumerate(zip(b.T, f)):  # type: ignore
+        for i, (comp_s, comp_t) in enumerate(zip(b.T, f)):  
             im_ax = fig.add_subplot(gs[i, 0], sharex=first_im_ax, sharey=first_im_ax)
             if first_im_ax is None:
                 first_im_ax = im_ax

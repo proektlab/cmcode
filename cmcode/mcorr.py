@@ -2,7 +2,7 @@
 Motion correction utilities
 """
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, field, asdict, replace
 from functools import cached_property
 import logging
@@ -12,8 +12,7 @@ from pathlib import Path
 import re
 import tempfile
 import tifffile
-from typing import Optional, Union, ParamSpec, Any
-from typing_extensions import Self
+from typing import Optional, Union, ParamSpec, Any, Self
 
 import caiman as cm
 from caiman.base.movies import get_file_size
@@ -35,6 +34,8 @@ from cmcode import caiman_analysis as cma, caiman_params as cmp
 from cmcode.util import paths
 from cmcode.util.image import BorderSpec
 from cmcode.util.types import NoMatchingResultError, Array4D
+
+P = ParamSpec('P')
 
 
 @dataclass(frozen=True)
@@ -63,7 +64,7 @@ class MCResult(paths.CustomPathMappable):
     mmap_file_transposed: Optional[str] = field(default=None, repr=False)  # deprecated, keep for unpickling
 
     # cache for plane results to lazy load other fields
-    _loaded_results: list[Optional[PlaneMcorrResult]] = field(default_factory=lambda: [], repr=False)
+    _loaded_results: list[Optional[PlaneMcorrResult]] = field(default_factory=list, repr=False)
 
 
     def __post_init__(self):
@@ -82,9 +83,9 @@ class MCResult(paths.CustomPathMappable):
         state = self.__dict__.copy()
         keys = list(state.keys())
         for key in keys:
-            if key in ('_loaded_results', 'piecewise_info'):
-                del state[key]
-            elif hasattr(type(self), key) and isinstance(getattr(type(self), key), cached_property):
+            if key in ('_loaded_results', 'piecewise_info') or (
+                hasattr(type(self), key) and isinstance(getattr(type(self), key), cached_property)
+            ):
                 del state[key]
         return state
 
@@ -317,7 +318,6 @@ class MCResult(paths.CustomPathMappable):
         )
 
 
-    P = ParamSpec('P')
     def apply_path_mapper(self, path_mapper: paths.PathMapper[P], *args: P.args, **kwargs: P.kwargs) -> Self:
         """Implements CustomPathMappable by normalizing paths to memmap files"""
         return replace(self, mmap_files=tuple(path_mapper(list(self.mmap_files), *args, **kwargs)))
@@ -396,9 +396,9 @@ class MCResult(paths.CustomPathMappable):
         mov_center = mov[(slice(None),) + slices]
 
         if torch.cuda.is_available():
-            device = torch.device('cuda')  # type: ignore
+            device = torch.device('cuda')
         else:
-            device = torch.device('cpu')  # type: ignore
+            device = torch.device('cpu')
         
         return get_pc_metrics(mov_center, device=device)[:2]
 
@@ -442,7 +442,7 @@ def set_output_location(output_path: Union[str, Path]) -> Generator[None, None, 
     if not os.path.exists(mcorr_dir):
         os.makedirs(mcorr_dir, exist_ok=True)
 
-    prev_temp_dir = os.environ['CAIMAN_TEMP'] if 'CAIMAN_TEMP' in os.environ else None
+    prev_temp_dir = os.environ.get('CAIMAN_TEMP', None)
     try:
         os.environ['CAIMAN_TEMP'] = mcorr_dir
         yield
@@ -761,8 +761,8 @@ def get_suite2p_blocks_for_full_movie(
 
     # adjust to be relative to full movie
     block_size = (
-        block_size_reg[0] * (indices[0].step if indices[0].step else 1),
-        block_size_reg[1] * (indices[1].step if indices[1].step else 1)
+        block_size_reg[0] * (indices[0].step or 1),
+        block_size_reg[1] * (indices[1].step or 1)
     )
 
     yblocks = [np.array([yinds_reg[yblock[0]], yinds_reg[yblock[1]-1]+1]) for yblock in yblocks_reg]
@@ -835,7 +835,7 @@ def get_transposed_mmap_name(orig_mmap_names: Sequence[str], trans_params: cmp.T
         if trans_params.bg_filter_size != 20:  # only relevant if background-remove step is on
             extra_param_strings.append(f'filtersize{trans_params.bg_filter_size}')
         
-        if trans_params.bg_mean_scale != 1.:
+        if trans_params.bg_mean_scale != 1:
             extra_param_strings.append(f'scale{trans_params.bg_mean_scale:g}')
 
     if len(extra_param_strings) > 0:
@@ -856,7 +856,7 @@ def blur_forder_movie(input_mmap_path: str, output_mmap_path: str, ksize: int):
         return
 
     input_mov: cm.movie = cm.load(input_mmap_path)
-    T, *dims = input_mov.shape  # type: ignore
+    T, *dims = input_mov.shape
     n_pix = int(np.prod(dims))
 
     # create output file
@@ -880,19 +880,18 @@ def blurred_movies(input_mmap_files: Sequence[str], ksize=1) -> Generator[Sequen
     if ksize == 1:
         yield input_mmap_files
     else:
-        output_paths: list[str] = []
-        for input_path in input_mmap_files:
-            logging.info(f'Using Gaussian blur of size {ksize}')
-            file = tempfile.NamedTemporaryFile(suffix='.mmap', delete=False)
-            output_path = file.name
-            output_paths.append(output_path)
-            file.close()
-            blur_forder_movie(input_path, output_path, ksize=ksize)
+        logging.info(f'Using Gaussian blur of size {ksize}')
+        with ExitStack() as stack:
+            output_paths: list[str] = []
+
+            for input_path in input_mmap_files:
+                file = stack.enter_context(tempfile.NamedTemporaryFile(suffix='.mmap', delete_on_close=False))
+                output_path = file.name
+                output_paths.append(output_path)
+                file.close()
+                blur_forder_movie(input_path, output_path, ksize=ksize)
         
-        yield output_paths
-        # on exit, delete each file
-        for path in output_paths:
-            os.remove(path)         
+            yield output_paths      
 
 
 def get_background_estimate(

@@ -1,4 +1,5 @@
 """Path utilities"""
+from collections.abc import Sequence, Iterable, Generator, Callable
 from contextlib import contextmanager
 from datetime import datetime
 import logging
@@ -6,8 +7,7 @@ import os
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 import re
 from string import Template
-from typing import (Optional, Protocol, Union, Literal, Sequence, Callable, Generic, Generator,
-                    Iterable, TypeVar, ParamSpec, Concatenate, runtime_checkable, overload, assert_type)
+from typing import Optional, Protocol, Union, Literal, Self, Concatenate, runtime_checkable, overload
 
 import mesmerize_core as mc
 import numpy as np
@@ -95,7 +95,6 @@ def set_caiman_data_dir(path: Union[str, Path, None]):
 # ------ equivalent path handling -------#
 
 
-Self = TypeVar('Self')
 class EquivalentPaths(Protocol):
     windows_paths: list[PureWindowsPath]
     posix_paths: list[PurePosixPath]
@@ -210,11 +209,8 @@ class EquivalentPathsByPlatform(EquivalentPaths):
 
 # the below is some code that allows applying a couple functions robustly to paths or objects that contain paths 
 PathMappable = Union[None, str, PurePath, np.bytes_, 'CustomPathMappable', list['PathMappable']]
-P = ParamSpec('P')
-PM = TypeVar('PM', bound=PathMappable)
-N = TypeVar('N', bound='CustomPathMappable')
 
-class PathMapper(Protocol[P]):
+class PathMapper[**P](Protocol):
     """Function that can normalize a path or Sequence of paths"""
     @overload
     def __call__(self, obj: None, *args: P.args, **kwargs: P.kwargs) -> None: ...
@@ -226,10 +222,10 @@ class PathMapper(Protocol[P]):
     def __call__(self, obj: PurePath, *args: P.args, **kwargs: P.kwargs) -> PurePath: ...
 
     @overload
-    def __call__(self, obj: list[PM], *args: P.args, **kwargs: P.kwargs) -> list[PM]: ...
+    def __call__[PM: PathMappable](self, obj: list[PM], *args: P.args, **kwargs: P.kwargs) -> list[PM]: ...
 
     @overload
-    def __call__(self, obj: N, *args: P.args, **kwargs: P.kwargs) -> N: ...
+    def __call__[N: 'CustomPathMappable'](self, obj: N, *args: P.args, **kwargs: P.kwargs) -> N: ...
 
     def __call__(self, obj: PathMappable, *args: P.args, **kwargs: P.kwargs) -> PathMappable: ...
 
@@ -237,12 +233,12 @@ class PathMapper(Protocol[P]):
 @runtime_checkable
 class CustomPathMappable(Protocol):
     """Object whose paths can be normalized"""
-    def apply_path_mapper(self: Self, path_mapper: PathMapper[P], *args: P.args, **kwargs: P.kwargs) -> Self:
+    def apply_path_mapper[**P](self: Self, path_mapper: PathMapper[P], *args: P.args, **kwargs: P.kwargs) -> Self:
         """Fix paths within object for current host"""
         ...
 
 
-def accept_any_path_mappable(wrapped_fn: Callable[Concatenate[Union[str, PurePath], P], PurePath]) -> PathMapper[P]:
+def accept_any_path_mappable[**P](wrapped_fn: Callable[Concatenate[Union[str, PurePath], P], PurePath]) -> PathMapper[P]:
     """
     Decorator that converts a function that takes a string and retuns
     another string to one that also handles None and nested lists of items
@@ -258,10 +254,10 @@ def accept_any_path_mappable(wrapped_fn: Callable[Concatenate[Union[str, PurePat
     def wrapper(obj: PurePath, *args: P.args, **kwargs: P.kwargs) -> PurePath: ...
 
     @overload
-    def wrapper(obj: list[PM], *args: P.args, **kwargs: P.kwargs) -> list[PM]: ...
+    def wrapper[PM: PathMappable](obj: list[PM], *args: P.args, **kwargs: P.kwargs) -> list[PM]: ...
 
     @overload
-    def wrapper(obj: N, *args: P.args, **kwargs: P.kwargs) -> N: ...
+    def wrapper[N: CustomPathMappable](obj: N, *args: P.args, **kwargs: P.kwargs) -> N: ...
 
     def wrapper(obj: PathMappable, *args: P.args, **kwargs: P.kwargs) -> PathMappable:
         if obj is None:

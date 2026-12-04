@@ -3,8 +3,8 @@ from collections.abc import Mapping, Sequence, Callable
 from dataclasses import dataclass
 from functools import partialmethod, partial, reduce
 import math
-from typing import Union, Optional, Any, Literal, TypeVar, overload, get_args
-from typing_extensions import Self
+from typing import Union, Optional, Any, Literal, overload
+from typing import Self
 
 import cv2
 from matplotlib.axes import Axes
@@ -18,7 +18,7 @@ from scipy.ndimage import median_filter
 from mesmerize_core.utils import Border
 
 from cmcode.util.scaled import ScaledDataFrame, ScaledSeries, ScaledPixels
-from cmcode.util.types import Integral, Real
+from cmcode.util.types import Real
 
 
 COLORS = {
@@ -160,8 +160,7 @@ class BorderSpec:
         else:
             return NotImplemented
 
-    __eq__ = partialmethod(_comparison_op, '__eq__')  # type: ignore
-    __ne__ = partialmethod(_comparison_op, '__ne__')  # type: ignore
+    __eq__ = partialmethod(_comparison_op, '__eq__')
     __lt__ = partialmethod(_comparison_op, '__lt__')
     __le__ = partialmethod(_comparison_op, '__le__')
     __gt__ = partialmethod(_comparison_op, '__gt__')
@@ -177,7 +176,7 @@ class BorderSpec:
     
     @classmethod
     def combine(cls, fn: Callable[[float, float], float],
-                border1: Union[None, Real, Self], border2: Union[None, Real, Self]) -> Self:
+                border1: Union[Real, Self, None], border2: Union[Real, Self, None]) -> Self:
         """Combine 2 borders into a BorderSpec by applying the given function to each pair of matching dimensions.""" 
         if isinstance(border1, Real):
             border1 = cls.equal(border1)
@@ -321,7 +320,10 @@ class BorderSpec:
     def slices(self, shape: Sequence[int]) -> tuple[slice, slice]:
         """Make indexing slices for these borders given an image shape"""
         shape2d = shape[:2]
-        return (slice(self.top, shape2d[0]-self.bottom), slice(self.left, shape2d[1]-self.right))
+        return (
+            slice(max(self.top, 0), max(shape2d[0]-max(self.bottom, 0), 0)),
+            slice(max(self.left, 0), max(shape2d[1]-max(self.right, 0), 0))
+        )
 
     def pad_widths(self) -> tuple[tuple[int, int], tuple[int, int]]:
         """Make pad_width to input to np.pad"""
@@ -597,9 +599,8 @@ def remap_points(
     return np.column_stack(mapped_vals)
 
 
-DataFrameType = TypeVar('DataFrameType', bound=pd.DataFrame)
-def remap_points_from_df(df: DataFrameType, x_remap: Optional[np.ndarray],
-                         y_remap: Optional[np.ndarray]) -> DataFrameType:
+def remap_points_from_df[DataFrameType: pd.DataFrame](
+    df: DataFrameType, x_remap: Optional[np.ndarray], y_remap: Optional[np.ndarray]) -> DataFrameType:
     """
     Map a set of points from one coordinate system to another using a nonrigid mapping
     There must be 2 columns called x and y. A copy will be returned with x and y mapped
@@ -637,7 +638,7 @@ def remap_points_from_df(df: DataFrameType, x_remap: Optional[np.ndarray],
 
 
 def preprocess_proj_for_seed(mean_img: onp.Array2D[np.floating], med_w: int = 25,
-                             borders: list[BorderSpec] = [BorderSpec.equal(0)]) -> onp.Array2D[np.floating]:
+                             borders: Sequence[BorderSpec] = (BorderSpec.equal(0),)) -> onp.Array2D[np.floating]:
     """Make a brightness-normalized mean image for CNMF seed calculation"""
     concat_planes = len(borders)
 

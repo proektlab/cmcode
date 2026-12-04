@@ -58,10 +58,6 @@ if TYPE_CHECKING:
         def _constructor(self):
             return MescoreBatch
 
-        @property
-        def _constructor_sliced(self):
-            return MescoreSeries
-
         # columns
         algo: pd.Series
         item_name: pd.Series
@@ -104,6 +100,9 @@ if TYPE_CHECKING:
         caiman: mc.caiman_extensions.CaimanSeriesExtensions
         mcorr: mc.caiman_extensions.MCorrExtensions
         cnmf: mc.caiman_extensions.CNMFExtensions
+
+    _constructor_sliced = MescoreSeries
+
 else:
     class MescoreBatch:
         pass

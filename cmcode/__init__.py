@@ -2,8 +2,8 @@
 # for some reason, we need to import QtWidgets before cellpose
 # and maybe other Qt imports to avoid lots of scary warnings
 try:
-    from qtpy import Qt, QtWidgets  # noqa: F401
-except Exception:
+    from qtpy import Qt, QtWidgets  # noqa: F401  # ty: ignore[missing-module-member]
+except Exception:  # ruff: ignore[blind-except, try-except-pass]
     pass
 
 import logging
@@ -42,9 +42,7 @@ def setup_logging(log_level: Union[int, str], force: bool = True):
     
     # add specific filter for noisy motion correction log messages
     def filter_mc_logs(record: logging.LogRecord):
-        if record.funcName == 'tile_and_correct' and record.getMessage() in ['Extracting patches', 'extracting shifts for each patch']:
-            return False
-        return True
+        return not (record.funcName == 'tile_and_correct' and record.getMessage() in ['Extracting patches', 'extracting shifts for each patch'])
 
     caiman_logger = logging.getLogger('caiman')
     caiman_logger.setLevel(log_level)

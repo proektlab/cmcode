@@ -4,7 +4,8 @@ Functions for doing grid searches of parameters using mesmerize-core
 from itertools import product
 import os
 from pathlib import Path
-from typing import Any, Optional, Iterable, Union, Mapping, Sequence, cast
+from typing import Any, Optional, Union, cast
+from collections.abc import Iterable, Mapping, Sequence
 
 import matplotlib.pyplot as plt
 
@@ -109,7 +110,7 @@ class GridsearchError(RuntimeError):
 
 def make_contour_pdf(batch: types.MescoreBatch, uuid: str):
     """Produce PDF of contours for a given batch item, with accepted/rejected ROIs marked."""
-    res_series: types.MescoreSeries = batch.loc[batch.uuid == uuid, :].iloc[0]  # type: ignore
+    res_series: types.MescoreSeries = batch.loc[batch.uuid == uuid, :].iloc[0]
     corr_bg = res_series.caiman.get_corr_image()
     cnmf = res_series.cnmf.get_output()
     output_dir = Path(res_series.cnmf.get_output_path()).parent

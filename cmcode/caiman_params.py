@@ -1,5 +1,6 @@
 from collections.abc import Container, Iterator, Collection, Sequence, Mapping
 from copy import deepcopy
+from dataclasses import fields
 from datetime import date
 from enum import IntEnum, auto
 from functools import cache
@@ -8,7 +9,7 @@ from itertools import pairwise
 import logging
 import os
 from pathlib import Path
-from typing import Optional, Literal, Union, Any, Type, Annotated, cast
+from typing import Optional, Literal, Union, Any, Annotated, cast, Self
 from typing_extensions import TypedDict
 import warnings
 
@@ -20,7 +21,6 @@ import pandas as pd
 from pydantic import BaseModel, ConfigDict, TypeAdapter, BeforeValidator, Field, PrivateAttr, computed_field, model_validator
 from pydantic.dataclasses import dataclass
 from pydantic.json_schema import SkipJsonSchema, PydanticJsonSchemaWarning
-from typing_extensions import Self
 
 from cmcode.util import types, paths, image
 
@@ -131,7 +131,7 @@ class StageParams:
 @dataclass(kw_only=True, frozen=True)
 class ConversionParams(StageParams):
     """Settings for convert_to_tif"""
-    crop: BorderDict = Field(default_factory=lambda: {'left': 0, 'right': 0, 'top': 0, 'bottom': 0})  # borders to crop out of image
+    crop: BorderDict = Field(default_factory=lambda: Border(left=0, right=0, top=0, bottom=0))  # borders to crop out of image
     downsample_factor: Optional[int] = None
     keep_3d: bool = False
 
@@ -277,7 +277,7 @@ class CellposeParams(StageParams):
     normalize: Union[bool, dict] = True
     invert: bool = False
     rescale: Optional[float] = None
-    diameter: Union[None, float, list[float]] = None
+    diameter: Union[float, list[float], None] = None
     flow_threshold: Optional[float] = 0.8  # modified from cellpose default
     cellprob_threshold: Optional[float] = -3.  # modified from cellpose default
     min_size: Optional[int] = 15
@@ -298,15 +298,17 @@ class CellposeParams(StageParams):
 
 
 @dataclass(kw_only=True, frozen=True)
-class SeedParams(StageParams):
-    """Params for producing spatial seed"""
+class ProjForSeedParams:
+    """argumemts fpr get_projection_for_seed"""
     type: str = 'none' # e.g. "mean", "skew"; "none" means don't use a seed at all
     norm_medw: Optional[int] = None
     blur_size: int = 1  # 1 = blurring in projection disabled
     borders: Optional[list[BorderDict]] = None  # None = auto-fill from mcorr
 
-    # defaults from my_extract_binary_masks_from_structural_channel
-    gSig: Annotated[Union[None, int, Sequence[int]], ReadNDArray] = 5  # neuron pixel size (None = same as CNMF gSig)
+@dataclass(kw_only=True, frozen=True)
+class CaimanMaskExtractArgs:
+    """arguments for my_extract_binary_masks_from_structural_channel"""
+    gSig: Annotated[Union[int, Sequence[int], None], ReadNDArray] = 5  # neuron pixel size (None = same as CNMF gSig)
     blur_type: params.LitStr[Literal['box', 'gaussian']] = 'gaussian'
     blur_gSig_multiple: Optional[float] = None  # this is for the extract_binary_masks step, not projection
     min_area_size: int = 30
@@ -314,9 +316,25 @@ class SeedParams(StageParams):
     expand_method: params.LitStr[Literal['closing', 'dilation']] = 'closing'
     selem: params.NDArray = Field(default_factory=lambda: np.ones((3, 3)))
 
+@dataclass(kw_only=True, frozen=True)
+class SeedParams(ProjForSeedParams, CaimanMaskExtractArgs, StageParams):
+    """Params for producing spatial seed"""
     # if set, uses cellpose instead of my_extract_binary_masks_from_structural_channel
     use_cellpose: bool = False
     cellpose_params: CellposeParams = CellposeParams()
+
+    def to_proj_for_seed_params(self) -> ProjForSeedParams:
+        """Get just the params related to making a projection"""
+        field_names = {f.name for f in fields(ProjForSeedParams) if f.init}
+        return ProjForSeedParams(**{name: getattr(self, name) for name in field_names})
+
+    def to_caiman_mask_extract_args(self, default_gSig: Union[int, Sequence[int], None] = None) -> CaimanMaskExtractArgs:
+        """Get just the params related to using my_extract_binary_masks_from_structural_channel"""
+        field_vals = {f.name: getattr(self, f.name) for f in fields(CaimanMaskExtractArgs) if f.init}
+        if self.gSig is None:
+            field_vals['gSig'] = default_gSig
+        return CaimanMaskExtractArgs(**field_vals)
+
 
     @classmethod
     def infer_from_seed_path(cls, path_to_seed: Union[str, Path]) -> Self:
@@ -371,8 +389,8 @@ class SeedParams(StageParams):
         for diff_param in super().get_differing_params(other, metadata, ignore=ignore):
             if diff_param == 'gSig':
                 # treat 1-element sequences the same as scalars
-                val1 = np.atleast_1d(getattr(self, 'gSig'))
-                val2 = np.atleast_1d(getattr(other, 'gSig'))
+                val1 = self.gSig if self.gSig is None else np.atleast_1d(self.gSig)
+                val2 = other.gSig if other.gSig is None else np.atleast_1d(other.gSig)
                 if all_same(val1, val2):
                     continue
 
@@ -591,7 +609,7 @@ class McorrParamStruct(ParamStruct, validate_assignment=True):
     @model_validator(mode='after')
     def _set_ref(self):
         """Set reference to other motion params"""
-        object.__setattr__(self.mcorr_extra, '_mcorr_params', self)
+        object.__setattr__(self.mcorr_extra, '_mcorr_params', self)  # ruff: ignore[unnecessary-dunder-call]
         return self
 
 class UpToMcorrParamStruct(UpToConvertParamStruct, McorrParamStruct):
@@ -925,7 +943,7 @@ class SessionAnalysisParams(UpToEvalParamStruct):
 
 # convenience mappings to find params container for a given analysis stage
 # (however, it is not useful for type checking/generics)
-stage_only_params: dict[AnalysisStage, Type[ParamStruct]] = {
+stage_only_params: dict[AnalysisStage, type[ParamStruct]] = {
     AnalysisStage.START: ParamStruct,
     AnalysisStage.CONVERT: ConvertParamStruct,
     AnalysisStage.MCORR: McorrParamStruct,
@@ -938,7 +956,7 @@ stage_only_params: dict[AnalysisStage, Type[ParamStruct]] = {
 }
 
 
-stage_cumulative_params: dict[AnalysisStage, Type[ParamStruct]] = {
+stage_cumulative_params: dict[AnalysisStage, type[ParamStruct]] = {
     AnalysisStage.START: ParamStruct,
     AnalysisStage.CONVERT: UpToConvertParamStruct,
     AnalysisStage.MCORR: UpToMcorrParamStruct,

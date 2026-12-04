@@ -6,14 +6,14 @@ import logging
 import os
 from pathlib import Path
 import shutil
-from typing import Any, Optional
+from typing import Any, Optional, Literal
 
+from caiman.source_extraction.cnmf.params import CNMFParams
 import numpy as np
 
 from cmcode import caiman_analysis as cma, caiman_params as cmp
 from cmcode.util.paths import normalize_path, params_file_for_result
-
-from caiman.source_extraction.cnmf.params import CNMFParams
+from cmcode.util.sbx_data import get_sess_ids_and_trial_numbers_from_files
 
 
 def reconstruct_sessdata_obj(sessdata: 'cma.SessionAnalysis', loaded_info: dict[str, Any]):
@@ -91,7 +91,19 @@ def _update_loaded_fields(loaded_info: dict[str, Any]):
         if field in loaded_info:
             loaded_info[field] = normalize_path(loaded_info[field])
 
-    # 4. Move result files into their stage subdirectories
+    # 4. Deal with SBX files (after path normalization)
+    try:
+        sbx_files: list[str] = loaded_info['sbx_files']
+    except KeyError as e:
+        raise RuntimeError('sbx_files not found; must be present to load SessionAnalysis') from e
+
+    if 'trial_numbers' not in loaded_info or 'source_session_per_trial' not in loaded_info:
+        loaded_info['source_session_per_trial'], loaded_info['trial_numbers'], b_valid = \
+            get_sess_ids_and_trial_numbers_from_files(sbx_files)
+        if not all(b_valid):
+            raise RuntimeError('Session or trial numbers could not be inferred from some sbx filenames')
+
+    # 5. Move result files into their stage subdirectories
     # Plane TIFs go in the 'conversion' subdir
     if (plane_tifs := loaded_info['plane_tifs']) is not None:
         new_plane_tifs = []
@@ -175,36 +187,32 @@ def _params_from_loaded_fields(loaded_info: dict[str, Any]) -> cmp.SessionAnalys
         raise ValueError('Cannot construct SessionAnalysis without params JSON file or either params or cnmf_params field')
 
     # build params from CNMF params and fields that used to be stored on the object
-    conv_changes = {}
-    for conv_field in ['odd_row_offset', 'downsample_factor', 'crop']:
-        if conv_field in legacy:
-            conv_changes[conv_field] = legacy[conv_field]
+    conversion = cmp.ConversionParams(**{
+        conv_field: legacy[conv_field]
+        for conv_field in ['odd_row_offset', 'downsample_factor', 'crop'] if conv_field in legacy
+    })
 
     if 'odd_row_ndeads' in legacy:
-        conv_changes['odd_row_ndead'] = legacy['odd_row_ndeads']
+        conversion = conversion.replace(odd_row_ndead=legacy['odd_row_ndeads'])
 
     if (rec_type := loaded_info.get('rec_type')) and rec_type in ('learning_ppc_dlx', 'dlx_calibration'):
         # set channel for structural rec types to 1
-        conv_changes['channel'] = 1
+        conversion = conversion.replace(channel=1)
 
-    conversion = cmp.ConversionParams(**conv_changes)
 
     # old method was to auto adjust indices only if rigid shifts were used
-    mcorr_extra_changes = {}
-    if loaded_info.get('mc_result') and not cnmf_params.motion['pw_rigid']:
-        mcorr_extra_changes['_indices_are_adjusted'] = True
+    mcorr_extra = cmp.McorrParamsExtra(
+        _indices_are_adjusted=bool(loaded_info.get('mc_result') and not cnmf_params.motion['pw_rigid']))
 
-    mcorr_extra = cmp.McorrParamsExtra(**mcorr_extra_changes)
 
-    trans_changes = {}
-    if 'highpass_cutoff' in legacy:
-        trans_changes['highpass_cutoff'] = legacy['highpass_cutoff']
+    transposition = cmp.TranspositionParams(**
+        {'highpass_cutoff': legacy['highpass_cutoff']} if 'highpass_cutoff' in legacy else {}
+    )
 
-    transposition = cmp.TranspositionParams(**trans_changes)
-
-    cnmf_extra_changes = {}
 
     # try to infer seed params from the existing seed file, if any
+    cnmf_extra = cmp.CNMFParamsExtra()
+    got_seed_params = False
     cnmf_fit_filename: Optional[str] = loaded_info.get('cnmf_fit_filename')
     if cnmf_fit_filename is not None:
         # look for Ain... file in same directory (should be mesmerize directory)
@@ -213,29 +221,25 @@ def _params_from_loaded_fields(loaded_info: dict[str, Any]) -> cmp.SessionAnalys
         matching_files = glob('Ain_*.npy', root_dir=cnmf_run_dir)
         if len(matching_files) == 1:
             seed_path = os.path.join(cnmf_run_dir, matching_files[0])
-            cnmf_extra_changes['seed_params'] = cmp.SeedParams.infer_from_seed_path(seed_path)
+            cnmf_extra = cnmf_extra.replace(seed_params=cmp.SeedParams.infer_from_seed_path(seed_path))
+            got_seed_params = True
             logging.info('Successfully inferred seed params')
         elif len(matching_files) == 0:
             logging.info('No seed file found; assuming no seed was used')
         else:
             logging.warning('Failed to infer seed params: multiple seed files found')
 
-    if 'seed_params' not in cnmf_extra_changes and 'seed_params' in legacy:
+    if not got_seed_params and 'seed_params' in legacy:
         # saved seed params take lower precedence. small chance it does not match CNMF results.
         logging.info('Loading seed params saved in SessionAnalysis object')
-        cnmf_extra_changes['seed_params'] = legacy['seed_params']
+        cnmf_extra = cnmf_extra.replace(seed_params=legacy['seed_params'])
 
-    cnmf_extra = cmp.CNMFParamsExtra(**cnmf_extra_changes)
+    cnmf_post = cmp.CNMFPostprocessParams(**
+        {'crossplane_merge_thr': legacy['crossplane_merge_thr']} if 'crossplane_merge_thr' in legacy else {})
 
-    cnmf_post_changes = {}
-    if 'crossplane_merge_thr' in legacy:
-        cnmf_post_changes['crossplane_merge_thr'] = legacy['crossplane_merge_thr']
-
-    cnmf_post = cmp.CNMFPostprocessParams(**cnmf_post_changes)
-
-    eval_extra_changes = {}
+    snr_type: Optional[Literal['normal', 'gamma']] = None
     if 'snr_type' in legacy:
-        eval_extra_changes['snr_type'] = legacy['snr_type']
+        snr_type = legacy['snr_type']
     elif cnmf_fit_filename is not None:
         # try to infer from CNMF estimates
         cnmf_fit = cma.load_cnmf(cnmf_fit_filename, quiet=True)
@@ -245,9 +249,8 @@ def _params_from_loaded_fields(loaded_info: dict[str, Any]) -> cmp.SessionAnalys
         else:
             # set snr type based on whether gamma SNR values are populated
             snr_type = 'normal' if cnmf_fit.estimates.snr_gamma_vals is None else 'gamma'
-            eval_extra_changes['snr_type'] = snr_type
 
-    eval_extra = cmp.EvalParamsExtra(**eval_extra_changes)
+    eval_extra = cmp.EvalParamsExtra(**{'snr_type': snr_type} if snr_type else {})
 
     return cmp.SessionAnalysisParams.from_cnmf_params(
         cnmf=cnmf_params, conversion=conversion, mcorr_extra=mcorr_extra, transposition=transposition,

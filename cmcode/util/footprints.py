@@ -4,8 +4,7 @@ from dataclasses import dataclass, asdict
 from functools import cache
 import logging
 import math
-from typing import Any, Literal, Union, Optional, cast
-from typing_extensions import Self
+from typing import Literal, Union, Optional, cast, Self
 from warnings import warn
 
 from caiman.base.rois import norm_nrg
@@ -191,9 +190,9 @@ def collapse_footprints_to_xy(
     for plane_footprints in footprints_per_plane:
         match method:
             case "sum":
-                xy_footprints += plane_footprints
+                xy_footprints = xy_footprints + plane_footprints
             case "nrg":
-                xy_footprints += sparse.csc_matrix(plane_footprints).power(2)
+                xy_footprints = xy_footprints + sparse.csc_matrix(plane_footprints).power(2)
             case _:
                 raise ValueError(f'Unrecognized method {method}')
 
@@ -439,9 +438,10 @@ def map_footprints(A: MaybeSparse, xy_remap: RemapOrNull) -> sparse.csc_matrix[n
     return sparse.csc_matrix(sparse.coo_matrix((coo_data, (rows, cols)), shape=A2.shape))
 
 
-def make_spatial_seed_caiman(proj: onp.Array2D[np.floating], seed_params_extra: dict[str, Any]) -> sparse.csc_array[np.bool_]:
+def make_spatial_seed_caiman(
+    proj: onp.Array2D[np.floating], borders: Sequence[BorderSpec],
+    mask_extract_args=cmp.CaimanMaskExtractArgs()) -> sparse.csc_array[np.bool_]:
     """Extract binary spatial seed from projection image and parameters"""
-    borders: list[BorderSpec] = seed_params_extra.pop('borders')
     concat_planes = len(borders)
     
     # get masks from each plane separately
@@ -454,7 +454,7 @@ def make_spatial_seed_caiman(proj: onp.Array2D[np.floating], seed_params_extra: 
     for plane, border in zip(planes, borders):
         center_slices = border.slices(plane.shape)
         plane_center = plane[center_slices]
-        Ain_center, _ = cmcustom.my_extract_binary_masks_from_structural_channel(plane_center, **seed_params_extra)
+        Ain_center, _ = cmcustom.my_extract_binary_masks_from_structural_channel(plane_center, **asdict(mask_extract_args))
         # fix rows to take border into account
         ind_array = np.arange(plane.size, dtype=np.int32).reshape(plane.shape, order='F')
         inds_used = ind_array[center_slices].ravel(order='F')
@@ -465,7 +465,7 @@ def make_spatial_seed_caiman(proj: onp.Array2D[np.floating], seed_params_extra: 
         )
         Ain_planes.append(Ain_plane)
 
-    return sparse.block_diag(Ain_planes, format='csc')  # type: ignore
+    return sparse.block_diag(Ain_planes, format='csc')
 
 
 def make_spatial_seed_from_masks(masks: onp.Array2D[np.integer]) -> sparse.csc_array[np.bool_]:
@@ -482,8 +482,8 @@ def make_spatial_seed_from_masks(masks: onp.Array2D[np.integer]) -> sparse.csc_a
 
 
 def make_spatial_seed(
-    proj: onp.Array2D[np.floating], seed_params: cmp.SeedParams, 
-    seed_params_extra: Optional[dict[str, Any]] = None, default_gSig=5) -> sparse.csc_array[np.bool_]:
+    proj: onp.Array2D[np.floating], seed_params: cmp.SeedParams, borders: Optional[Sequence[BorderSpec]] = None,
+    default_gSig=5) -> sparse.csc_array[np.bool_]:
     """Make seed given projection and seed params"""
     if seed_params.use_cellpose:
         cellparams = seed_params.cellpose_params
@@ -497,17 +497,12 @@ def make_spatial_seed(
         seed = make_spatial_seed_from_masks(masks)
 
     else:  # use my_extract_binary_masks_from_structural_channel
-        if seed_params_extra is None:
-            raise RuntimeError('Cannot compute seed using caiman without seed_params_extra')
+        if borders is None:
+            raise RuntimeError('Cannot compute seed using caiman without borders')
 
-        for extract_param in ('gSig', 'blur_type', 'blur_gSig_multiple', 'min_area_size', 'min_hole_size', 'expand_method', 'selem'):
-            seed_params_extra[extract_param] = getattr(seed_params, extract_param)
+        mask_extract_args = seed_params.to_caiman_mask_extract_args(default_gSig=default_gSig)
 
-        # fill in default value of gSig
-        if seed_params_extra['gSig'] is None:
-            seed_params_extra['gSig'] = default_gSig
-
-        seed = make_spatial_seed_caiman(proj, seed_params_extra)
+        seed = make_spatial_seed_caiman(proj, borders, mask_extract_args)
     return seed
 
 
@@ -842,8 +837,7 @@ def maxproj_per_cell(footprints: Sequence[FootprintsPerPlane], matchings: Sequen
         return maxproj
 
     if cached:
-        make_max_projection = cache(make_max_projection)
-
+        return cache(make_max_projection)
     return make_max_projection
 
 
@@ -933,8 +927,7 @@ def footprint_interpolator_per_cell(
             return interpolator_fn(all_footprints, zs, **asdict(interp_settings))
 
     if cached:
-        likelihood_map_interpolator = cache(likelihood_map_interpolator)
-
+        return cache(likelihood_map_interpolator), borders_exp
     return likelihood_map_interpolator, borders_exp
 
 
