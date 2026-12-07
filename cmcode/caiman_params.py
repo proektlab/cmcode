@@ -1,12 +1,12 @@
 from collections.abc import Container, Iterator, Collection, Sequence, Mapping
 from copy import deepcopy
-from dataclasses import fields
 from datetime import date
 from enum import IntEnum, auto
 from functools import cache
 import h5py
-from itertools import pairwise
+from itertools import batched
 import logging
+import math
 import os
 from pathlib import Path
 from typing import Optional, Literal, Union, Any, Annotated, cast, Self
@@ -18,9 +18,10 @@ from caiman.source_extraction.cnmf.utilities import all_same
 from caiman.utils.utils import recursively_load_dict_contents_from_group
 import numpy as np
 import pandas as pd
-from pydantic import BaseModel, ConfigDict, TypeAdapter, BeforeValidator, Field, PrivateAttr, computed_field, model_validator
-from pydantic.dataclasses import dataclass
-from pydantic.json_schema import SkipJsonSchema, PydanticJsonSchemaWarning
+from pydantic import (BaseModel, ConfigDict, TypeAdapter, BeforeValidator,
+                      Field, PrivateAttr, model_validator)
+from pydantic.dataclasses import dataclass, is_pydantic_dataclass
+from pydantic.json_schema import PydanticJsonSchemaWarning
 
 from cmcode.util import types, paths, image
 
@@ -46,6 +47,16 @@ class Border(TypedDict):
     bottom: int
 
 BorderDict = Annotated[Border, BeforeValidator(border_from_spec)]
+
+
+def real_fields(cls: type) -> dict[str, str]:
+    """
+    Get field names of a Pydantic dataclass that are not excluded
+    Returns a mapping of field names to aliases.
+    """
+    if not is_pydantic_dataclass(cls):
+        raise ValueError('real_fields can only be used on a Pydantic dataclass')
+    return {name: val.alias or name for name, val in cls.__pydantic_fields__.items() if val.exclude is not True}
 
 
 @dataclass(kw_only=True, frozen=True)
@@ -77,8 +88,8 @@ class StageParams:
 
     def get_differing_params(self, other: Self, metadata: dict[str, Any], ignore: Collection[str] = ()) -> Iterator[str]:
         """Find names of parameters that are different between self and other"""
-        for param in self.params():
-            if param in ignore:
+        for param, alias in real_fields(type(self)).items():
+            if param in ignore or alias in ignore:
                 continue
 
             mine = getattr(self, param)
@@ -86,16 +97,21 @@ class StageParams:
             if isinstance(mine, StageParams):
                 if isinstance(others, type(mine)):
                     for subparam in mine.get_differing_params(others, metadata):
-                        yield f'{param}.{subparam}'
+                        yield f'{alias}.{subparam}'
                 else:
-                    yield param
+                    yield alias
             elif not all_same(mine, others):
-                yield param
+                yield alias
 
 
     def matches(self, other: Self, metadata: dict[str, Any]) -> bool:
         """Find whether any parameters differ between self and other"""
         return not any(self.get_differing_params(other, metadata=metadata))
+
+    def __eq__(self, other):
+        if isinstance(other, type(self)):
+            return self.matches(other, metadata={})  # test param match without assuming any metadata
+        return NotImplemented
     
     def replace(self, **replacements) -> Self:
         """Make copy with replacements; like dataclasses.replace but recursing on other StageParams"""
@@ -128,7 +144,7 @@ class StageParams:
 # TODO: add stage params for file discovery (START stage) including trials_to_exclude, raw_dir, etc.
 
 
-@dataclass(kw_only=True, frozen=True)
+@dataclass(kw_only=True, frozen=True, eq=False)
 class ConversionParams(StageParams):
     """Settings for convert_to_tif"""
     crop: BorderDict = Field(default_factory=lambda: Border(left=0, right=0, top=0, bottom=0))  # borders to crop out of image
@@ -154,13 +170,16 @@ class ConversionParams(StageParams):
         # build list of fields that don't matter for outputs with current settings (or are checked separately)
         irrelevant_fields = {'chunk_size', 'odd_row_offset', 'odd_row_ndead', 'force_estim_ndead_offset'}.union(ignore)
 
-        other_max_ndead = None if other.odd_row_ndead is None else max(other.odd_row_ndead)
-        self_max_ndead = None if self.odd_row_ndead is None else max(self.odd_row_ndead)
+        other_max_ndead = None if other.odd_row_ndead is None else max(other.odd_row_ndead, default=0)
+        self_max_ndead = None if self.odd_row_ndead is None else max(self.odd_row_ndead, default=0)
         other_offset = other.odd_row_offset
         self_offset = self.odd_row_offset
 
-        if metadata['scanning_mode'] == 'unidirectional':
+        scan_mode = metadata.get('scanning_mode')
+        if scan_mode == 'unidirectional':
             # set odd_row_offset and odd_row_ndead as they are in the actual function
+            # Note this can only make max_ndead and offset compare equal when they wouldn't otherwise, not
+            # vice versa (as well as ignore interp/dead_pix_mode). We skip if we don't know the scan mode.
             if not other.force_estim_ndead_offset:
                 if other_max_ndead is None:
                     other_max_ndead = 0
@@ -173,6 +192,14 @@ class ConversionParams(StageParams):
                 if self_offset is None:
                     self_offset = 0
         
+        if (scan_mode is None and 'force_estim_ndead_offset' not in ignore 
+            and other.force_estim_ndead_offset != self.force_estim_ndead_offset
+            and (self_max_ndead == other_max_ndead == None or self_offset == other_offset == None)):
+            # if we don't know the scanning mode, assume that a difference in force_estim_ndead_offset matters
+            # even though it might not. In the unidirectional case, the above logic tests whether it actually
+            # affects max_ndead and offset.
+            yield 'force_estim_ndead_offset'
+
         if self_max_ndead == 0 and other_max_ndead == 0 and self_offset == 0 and other_offset == 0:
             # no correction to be done, can ignore dead pixel fields
             irrelevant_fields |= {'interp', 'dead_pix_mode'}
@@ -186,7 +213,7 @@ class ConversionParams(StageParams):
         yield from super().get_differing_params(other, metadata, ignore=irrelevant_fields)
 
 
-@dataclass(kw_only=True, frozen=True)
+@dataclass(kw_only=True, frozen=True, eq=False)
 class Suite2pRegistrationParams(StageParams):
     """
     Params for registration using Suite2p
@@ -210,17 +237,12 @@ class Suite2pRegistrationParams(StageParams):
     two_step_registration: bool = True   # turned on for low SNR
 
 
-@dataclass(kw_only=True, frozen=True)
+@dataclass(kw_only=True, frozen=True, eq=False)
 class McorrParamsExtra(StageParams):
     """Extra params for the motion correction step"""
-    # reference to other motion params to compute indices_exclude_fringe
-    _mcorr_params: 'SkipJsonSchema[Optional[McorrParamStruct]]' = Field(
-        default=None, init=False, exclude=True, repr=False
-    )
-
     # whether to automatically adjust indices to take odd_row_ndead, odd_row_offset and crop into account
-    # default = only for rigid motion correction.
-    _indices_exclude_fringe: Optional[bool] = Field(default=None, alias='indices_exclude_fringe')
+    # None = only for rigid motion correction (resolved by McorrParamStruct.mcorr_extra)
+    indices_exclude_fringe: Optional[bool] = None
 
     # not using this anymore, instead never updating the indices field in the "real" params
     # but rather creating a copy with adjusted indices when running motion correction
@@ -228,20 +250,16 @@ class McorrParamsExtra(StageParams):
 
     use_suite2p: bool = False
 
-    @computed_field
-    @property
-    def indices_exclude_fringe(self) -> bool:
-        """Determine indices_exclude_fringe from pw_rigid if None"""
-        if self._indices_exclude_fringe is not None:
-            return self._indices_exclude_fringe
-        
-        if self._mcorr_params is None:
-            raise RuntimeError('Cannot compute indices_exclude_fringe without reference to mcorr params')
-        
-        return not self._mcorr_params.motion.pw_rigid
+    def __setstate__(self, state: dict[str, Any]):
+        """Handle pickles from when indices_exclude_fringe was computed through a reference to the McorrParamStruct"""
+        state = dict(state)
+        state.pop('_mcorr_params', None)
+        if '_indices_exclude_fringe' in state:
+            state['indices_exclude_fringe'] = state.pop('_indices_exclude_fringe')
+        self.__dict__.update(state)
 
 
-@dataclass(kw_only=True, frozen=True)
+@dataclass(kw_only=True, frozen=True, eq=False)
 class TranspositionParams(StageParams):
     """Settings for transpose/concat planes"""
     highpass_cutoff: float = 0.
@@ -255,18 +273,16 @@ class TranspositionParams(StageParams):
     bg_mean_scale: float = 1.  # scalar to multiply by background mean before subtracting
 
     def get_differing_params(self, other: Self, metadata: dict[str, Any], ignore: Collection[str] = ()) -> Iterator[str]:
-        irrelevant_fields = set(ignore)
-
         if self.highpass_cutoff == 0 and other.highpass_cutoff == 0:
-            irrelevant_fields.add('highpass_order')
+            ignore = {'highpass_order', 'highpass_padtype', 'highpass_padlen'}.union(ignore)
         
         if not self.remove_bg_mean and not other.remove_bg_mean:
-            irrelevant_fields |= {'bg_filter_size', 'bg_mean_scale'}
+            ignore = {'bg_filter_size', 'bg_mean_scale'}.union(ignore)
 
-        yield from super().get_differing_params(other, metadata, ignore=irrelevant_fields)
+        yield from super().get_differing_params(other, metadata, ignore=ignore)
 
 
-@dataclass(kw_only=True, frozen=True)
+@dataclass(kw_only=True, frozen=True, eq=False)
 class CellposeParams(StageParams):
     """Params for using cellpose for seed"""
     # params to constructor
@@ -297,16 +313,16 @@ class CellposeParams(StageParams):
         return {n: getattr(self, n) for n in self.params() if n not in self._constr_params}
 
 
-@dataclass(kw_only=True, frozen=True)
-class ProjForSeedParams:
+@dataclass(kw_only=True, frozen=True, eq=False)
+class ProjForSeedParams(StageParams):
     """argumemts fpr get_projection_for_seed"""
     type: str = 'none' # e.g. "mean", "skew"; "none" means don't use a seed at all
     norm_medw: Optional[int] = None
     blur_size: int = 1  # 1 = blurring in projection disabled
     borders: Optional[list[BorderDict]] = None  # None = auto-fill from mcorr
 
-@dataclass(kw_only=True, frozen=True)
-class CaimanMaskExtractArgs:
+@dataclass(kw_only=True, frozen=True, eq=False)
+class CaimanMaskExtractArgs(StageParams):
     """arguments for my_extract_binary_masks_from_structural_channel"""
     gSig: Annotated[Union[int, Sequence[int], None], ReadNDArray] = 5  # neuron pixel size (None = same as CNMF gSig)
     blur_type: params.LitStr[Literal['box', 'gaussian']] = 'gaussian'
@@ -316,7 +332,7 @@ class CaimanMaskExtractArgs:
     expand_method: params.LitStr[Literal['closing', 'dilation']] = 'closing'
     selem: params.NDArray = Field(default_factory=lambda: np.ones((3, 3)))
 
-@dataclass(kw_only=True, frozen=True)
+@dataclass(kw_only=True, frozen=True, eq=False)
 class SeedParams(ProjForSeedParams, CaimanMaskExtractArgs, StageParams):
     """Params for producing spatial seed"""
     # if set, uses cellpose instead of my_extract_binary_masks_from_structural_channel
@@ -325,24 +341,58 @@ class SeedParams(ProjForSeedParams, CaimanMaskExtractArgs, StageParams):
 
     def to_proj_for_seed_params(self) -> ProjForSeedParams:
         """Get just the params related to making a projection"""
-        field_names = {f.name for f in fields(ProjForSeedParams) if f.init}
-        return ProjForSeedParams(**{name: getattr(self, name) for name in field_names})
+        return ProjForSeedParams(**{name: getattr(self, name) for name in real_fields(ProjForSeedParams)})
 
     def to_caiman_mask_extract_args(self, default_gSig: Union[int, Sequence[int], None] = None) -> CaimanMaskExtractArgs:
         """Get just the params related to using my_extract_binary_masks_from_structural_channel"""
-        field_vals = {f.name: getattr(self, f.name) for f in fields(CaimanMaskExtractArgs) if f.init}
+        field_vals = {f: getattr(self, f) for f in real_fields(CaimanMaskExtractArgs)}
         if self.gSig is None:
             field_vals['gSig'] = default_gSig
         return CaimanMaskExtractArgs(**field_vals)
 
 
-    @classmethod
-    def infer_from_seed_path(cls, path_to_seed: Union[str, Path]) -> Self:
-        """Infer seed params from deprecated filename encoding, partially based on modification time"""
+    def get_projection_name(self) -> str:
+        """
+        Make a string to identify the type of projection
+        (like get_spatial_seed_name but ignores parameters only used for identifying neurons)
+        """
+        proj_name = self.type
+        if self.blur_size > 1:
+            proj_name += f'_blur_{self.blur_size}'
+        if self.norm_medw is not None:
+            proj_name += f'_medw_{self.norm_medw}'
+        return proj_name
+
+    def get_spatial_seed_name(self) -> str:
+        """Make a string to identify the type of seed (used as filename)"""
+        proj_name = self.get_projection_name()
+
+        Ain_name = f'Ain_caiman_from_{proj_name}'
+        if self.use_cellpose:
+            Ain_name += '_cellpose'  # don't encode other params in filename, we have params file
+        else:
+            if self.gSig is not None:  # just leave out of name if default
+                gSig = self.gSig
+                if isinstance(gSig, int) or not hasattr(gSig, '__len__'):
+                    gSig = [gSig]
+                else:
+                    gSig = list(gSig)
+                Ain_name += '_gSig_' + ','.join(str(gs) for gs in gSig)
+
+            if self.blur_gSig_multiple is not None:
+                Ain_name += f'_blurmult_{self.blur_gSig_multiple:.2f}'
+        return Ain_name
+
+    @staticmethod
+    def read_seed_params_from_path(path_to_seed: Union[str, Path]) -> dict[str, Any]:
+        """Read just the seed params that are saved in a seed path (for non-cellpose only)"""
         mtime = date.fromtimestamp(os.stat(path_to_seed).st_mtime)
         # date when default changed and I did not otherwise save this info
         after_blur_type_change = mtime >= date(2025, 5, 1)
-        seed_params: dict[str, Any] = {'blur_type': 'gaussian' if after_blur_type_change else 'box'}
+        seed_params: dict[str, Any] = {
+            'blur_type': 'gaussian' if after_blur_type_change else 'box',
+            'gSig': None  # omitted from filename if None
+        }
 
         # decode filename
         filename = os.path.splitext(os.path.split(path_to_seed)[1])[0]
@@ -350,17 +400,28 @@ class SeedParams(ProjForSeedParams, CaimanMaskExtractArgs, StageParams):
             raise RuntimeError('Seed filename does not follow expected format')
         params_part = 'type' + filename.removeprefix('Ain_caiman_from')
         
-        for key, val in pairwise(params_part.split('_')):
-            if key == 'type':
-                seed_params['type'] = val
-            elif key == 'medw':
-                seed_params['norm_medw'] = int(val)
-            elif key == 'blur':
-                seed_params['blur_size'] = int(val)
-            elif key == 'gSig':
-                seed_params['gSig'] = tuple(int(sig) for sig in val.split(','))
-            elif key == 'blurmult':
-                seed_params['blur_gSig_multiple'] = float(val)
+        for parts in batched(params_part.split('_'), 2):
+            match parts:
+                case ('type', val):
+                    seed_params['type'] = val
+                case ('medw', val):
+                    seed_params['norm_medw'] = int(val)
+                case ('blur', val):
+                    seed_params['blur_size'] = int(val)
+                case ('gSig', val):
+                    seed_params['gSig'] = tuple(int(sig) for sig in val.split(','))
+                case ('blurmult', val):
+                    seed_params['blur_gSig_multiple'] = float(val)
+                case ('cellpose', *_):
+                    raise NotImplementedError('Inferring seed params from filename not supported with cellpose')
+                case _:
+                    raise RuntimeError('Seed filename does not follow expected format')                
+        return seed_params
+
+    @classmethod
+    def infer_from_seed_path(cls, path_to_seed: Union[str, Path]) -> Self:
+        """Infer seed params from deprecated filename encoding, partially based on modification time"""
+        seed_params = cls.read_seed_params_from_path(path_to_seed)
         return cls(**seed_params)
 
     @classmethod
@@ -372,7 +433,7 @@ class SeedParams(ProjForSeedParams, CaimanMaskExtractArgs, StageParams):
             norm_medw=25,
             gSig=np.unique(round_to_odd(np.array([5, 7, 9]) * scale)).tolist(),
             use_cellpose=use_cellpose,
-            cellpose_params=CellposeParams(flow_threshold=None, diameter=15.)
+            cellpose_params=CellposeParams(flow_threshold=None)
             )
 
     def get_differing_params(self, other: Self, metadata: dict[str, Any], ignore: Collection[str] = ()) -> Iterator[str]:
@@ -385,6 +446,9 @@ class SeedParams(ProjForSeedParams, CaimanMaskExtractArgs, StageParams):
             ignore = {
                 'gSig', 'blur_type', 'blur_gSig_multiple', 'min_area_size', 'min_hole_size', 'expand_method', 'selem'
             }.union(ignore)
+        elif not self.use_cellpose and not other.use_cellpose:
+            # ignore cellpose params
+            ignore = {'cellpose_params'}.union(ignore)
 
         for diff_param in super().get_differing_params(other, metadata, ignore=ignore):
             if diff_param == 'gSig':
@@ -397,7 +461,7 @@ class SeedParams(ProjForSeedParams, CaimanMaskExtractArgs, StageParams):
             yield diff_param
 
 
-@dataclass(kw_only=True, frozen=True)
+@dataclass(kw_only=True, frozen=True, eq=False)
 class CNMFParamsExtra(StageParams):
     """
     Extra parameters for operations associated with CNMF (that require
@@ -413,7 +477,7 @@ class CNMFParamsExtra(StageParams):
         default=0, exclude=True, repr=False, deprecated='this field is now in cnmf_post')  # pixels of dilation for the post-merge step
 
 
-@dataclass(kw_only=True, frozen=True)
+@dataclass(kw_only=True, frozen=True, eq=False)
 class CNMFPostprocessParams(StageParams):
     """
     Params that must match for the CNMF estimates to be used/loaded,
@@ -427,7 +491,7 @@ class CNMFPostprocessParams(StageParams):
     post_merge_sigma_s: float = 0.  # amount to smooth C, in seconds, when finding components to merge
 
 
-@dataclass(kw_only=True, frozen=True)
+@dataclass(kw_only=True, frozen=True, eq=False)
 class DffParams(StageParams):
     """Parameters for dF/F computation (F_dff and F_dff_denoised)"""
     baseline_pctile: float = 8.  # only used if auto_pctile is False
@@ -440,7 +504,7 @@ class DffParams(StageParams):
         return super().get_differing_params(other, metadata, ignore)
 
 
-@dataclass(kw_only=True, frozen=True)
+@dataclass(kw_only=True, frozen=True, eq=False)
 class EvalParamsExtra(StageParams):
     """Extra parameters for CNMF evaluation (do not require redoing CNMF)"""
     snr_type: params.LitStr[Literal['normal', 'gamma']] = 'normal'
@@ -480,7 +544,17 @@ class AnalysisStage(IntEnum):
 
 # recursive models for serializing/deserializing parameters for each stage
 
-class ParamStruct(BaseModel, revalidate_instances='always', ser_json_inf_nan='constants'):
+# validate_by_name is needed for fields with aliases because revalidating an instance validates its __dict__
+class ParamStruct(BaseModel, revalidate_instances='always', ser_json_inf_nan='constants',
+                  serialize_by_alias=True, validate_by_name=True):
+    @classmethod
+    def group_names(cls) -> dict[str, str]:
+        """
+        Names of the param groups (as used in change dicts, saved files and get_differing_params),
+        mapped to the names of the fields that store them
+        """
+        return {field.alias or name: name for name, field in cls.model_fields.items()}
+
     @classmethod
     def read_from_file(cls, path: Union[str, Path]) -> Self:
         with open(path, mode='r') as file:
@@ -506,7 +580,7 @@ class ParamStruct(BaseModel, revalidate_instances='always', ser_json_inf_nan='co
     
     def get_differing_params(
             self, other: Union['ParamStruct', params.CNMFParams], metadata: dict[str, Any], stage: Optional[AnalysisStage] = None,
-            include_different_toplevel=False, ignore_prereq_stages=False, exclude_quality=True,
+            include_different_toplevel=False, ignore_prereq_stages=False,
             params_to_exclude: Optional[Container[str]] = None, extra_params_to_exclude: Container[str] = ()) -> Iterator[str]:
         """
         Return flattened names of params that differ between first and second
@@ -532,24 +606,25 @@ class ParamStruct(BaseModel, revalidate_instances='always', ser_json_inf_nan='co
             if not isinstance(struct, CNMFParamStruct) or struct.cnmf_extra.seed_params.type == 'none':
                 seeded = False
 
-        first_fields = type(self).model_fields.keys()
+        # read groups by name rather than by field (e.g. to get mcorr_extra with indices_exclude_fringe resolved)
+        first_fields = type(self).group_names().keys()
         if isinstance(other, params.CNMFParams):
             second_fields = set(other.groups)
         else:
-            second_fields = type(other).model_fields.keys()
+            second_fields = type(other).group_names().keys()
 
         if stage is not None:
             if ignore_prereq_stages:
                 # subset to fields for this stage
-                stage_fields = stage_only_params[stage].model_fields.keys()
+                stage_fields = stage_only_params[stage].group_names().keys()
             else:
                 # subset to fields used up to this stage
-                stage_fields = stage_cumulative_params[stage].model_fields.keys()
+                stage_fields = stage_cumulative_params[stage].group_names().keys()
             first_fields &= stage_fields
             second_fields &= stage_fields
 
         for key in first_fields | second_fields:
-            if key in params_to_exclude or key in extra_params_to_exclude or (exclude_quality and key == 'quality'):
+            if key in params_to_exclude or key in extra_params_to_exclude:
                 continue
 
             if (key not in first_fields or key not in second_fields):
@@ -577,10 +652,11 @@ class ParamStruct(BaseModel, revalidate_instances='always', ser_json_inf_nan='co
                 for param in val1.get_differing_params(val2, metadata=metadata):
                     yield key + '.' + param
         
-    def do_params_match(self, other: Union['ParamStruct', params.CNMFParams], metadata: dict[str, Any],
-                        stage: Optional[AnalysisStage] = None, ignore_prereq_stages=False, exclude_quality=True) -> bool:
+    def do_params_match(
+        self, other: Union['ParamStruct', params.CNMFParams], metadata: dict[str, Any],
+        stage: Optional[AnalysisStage] = None, ignore_prereq_stages=False) -> bool:
         return not any(self.get_differing_params(
-            other, metadata=metadata, stage=stage, ignore_prereq_stages=ignore_prereq_stages, exclude_quality=exclude_quality))
+            other, metadata=metadata, stage=stage, ignore_prereq_stages=ignore_prereq_stages))
 
     
     def get_differing_params_from_file(
@@ -600,17 +676,33 @@ class ConvertParamStruct(ParamStruct):
 
 UpToConvertParamStruct = ConvertParamStruct
 
-class McorrParamStruct(ParamStruct, validate_assignment=True):
-    # validate assignment so the validator below runs whenever mcorr_extra is reassigned
+class McorrParamStruct(ParamStruct):
     motion: params.MotionParams
     suite2p_register: Suite2pRegistrationParams = Field(default_factory=Suite2pRegistrationParams)
-    mcorr_extra: McorrParamsExtra
+    # mcorr_extra as given (indices_exclude_fringe may be None); read it through the mcorr_extra property
+    mcorr_extra_raw: McorrParamsExtra = Field(alias='mcorr_extra')
 
-    @model_validator(mode='after')
-    def _set_ref(self):
-        """Set reference to other motion params"""
-        object.__setattr__(self.mcorr_extra, '_mcorr_params', self)  # ruff: ignore[unnecessary-dunder-call]
-        return self
+    @property
+    def mcorr_extra(self) -> McorrParamsExtra:
+        """mcorr_extra with indices_exclude_fringe resolved (if None, it is used only for rigid motion correction)"""
+        extra = self.mcorr_extra_raw
+        if extra.indices_exclude_fringe is None:
+            extra = extra.replace(indices_exclude_fringe=not self.motion.pw_rigid)
+        return extra
+
+    @mcorr_extra.setter
+    def mcorr_extra(self, value: McorrParamsExtra):
+        self.mcorr_extra_raw = value
+
+    def __setstate__(self, state: dict[str, Any]):
+        """Handle pickles from before mcorr_extra was stored in mcorr_extra_raw"""
+        fields = state.get('__dict__', state)
+        if 'mcorr_extra' in fields:
+            fields['mcorr_extra_raw'] = fields.pop('mcorr_extra')
+            fields_set = state.get('__pydantic_fields_set__')
+            if fields_set is not None and 'mcorr_extra' in fields_set:
+                state['__pydantic_fields_set__'] = (set(fields_set) - {'mcorr_extra'}) | {'mcorr_extra_raw'}
+        super().__setstate__(state)
 
 class UpToMcorrParamStruct(UpToConvertParamStruct, McorrParamStruct):
     pass
@@ -638,18 +730,29 @@ class CNMFParamStruct(ParamStruct):
     def model_validator(cls, data: Any) -> Any:
         """Handle compatibility when validating"""
         if isinstance(data, dict):
-            cls._handle_moved_cnmf_extra_params(data)
+            return cls._move_cnmf_extra_params(data)
         return data
 
     @staticmethod
-    def _handle_moved_cnmf_extra_params(data: dict[str, Any]):
-        """Deal with change in subgroup structure when loading data"""
-        if 'cnmf_extra' in data and isinstance(extra := data['cnmf_extra'], dict):
-            # if it's an object, we don't care
-            moved_subparams = ('crossplane_merge_thr', 'post_merge_within_planes', 'post_merge_dilation')
+    def _move_cnmf_extra_params(data: dict[str, Any]) -> dict[str, Any]:
+        """
+        Get a params change/initialization dict from the passed-in one that 
+        deletes some keys from the cnmf_extra subgroup
+        """
+        moved_subparams = ('crossplane_merge_thr', 'post_merge_within_planes', 'post_merge_dilation')
+
+        if ('cnmf_extra' in data and isinstance(extra := data['cnmf_extra'], Mapping)
+            and any(k in moved_subparams for k in extra)):
+
+            extra = dict(extra)
             for subp in moved_subparams:
                 if subp in extra:
                     del extra[subp]
+
+            data = dict(data)
+            data['cnmf_extra'] = extra
+
+        return data
 
 
 class UpToCNMFParamStruct(UpToTransposeParamStruct, CNMFParamStruct):
@@ -661,46 +764,63 @@ class CNMFPostParamStruct(ParamStruct):
 class UpToCNMFPostParamStruct(UpToCNMFParamStruct, CNMFPostParamStruct):
 
     @staticmethod
-    def _handle_moved_cnmf_extra_params(data: dict[str, Any]):
-        """Deal with change in subgroup structure when loading data"""
+    def _move_cnmf_extra_params(data: dict[str, Any]) -> dict[str, Any]:
+        """
+        Get a params change/initialization dict from the passed-in one that 
+        moves some keys from the cnmf_extra to cnmf_post subgroup
+        """
         moved_subparams = ('crossplane_merge_thr', 'post_merge_within_planes', 'post_merge_dilation')
-        post_missing = 'cnmf_post' not in data  # create object at end (for setstate)
-        post: Union[dict, CNMFPostprocessParams] = data.get('cnmf_post', {})
+        post_missing = 'cnmf_post' not in data  # create object at end (for setstate, where all fields should be objects)
+        post: Union[Mapping[str, Any], CNMFPostprocessParams] = data.get('cnmf_post', {})
+        extra: Union[Mapping[str, Any], CNMFParamsExtra] = data.get('cnmf_extra', {})
 
-        if 'cnmf_extra' in data:
-            extra: Union[dict, CNMFParamsExtra] = data['cnmf_extra']
-            
+        if extra:
             if isinstance(extra, CNMFParamsExtra):
                 if isinstance(post, CNMFPostprocessParams):
-                    return  # no reason to think the fields on "extra" are more valid
+                    return data # when we have 2 objects, no reason to think the fields on "extra" are more valid
                 
-                for subp in moved_subparams:
-                    if subp not in post:
-                        # use value from deprecated "extra" field
-                        with warnings.catch_warnings():
-                            warnings.simplefilter('ignore', DeprecationWarning)
-                            post[subp] = getattr(extra, subp)
+                if any(subp not in post for subp in moved_subparams):
+                    post = dict(post)
+
+                    for subp in moved_subparams:
+                        if subp not in post:
+                            # use value from deprecated "extra" field
+                            with warnings.catch_warnings():
+                                warnings.simplefilter('ignore', DeprecationWarning)
+                                post[subp] = getattr(extra, subp)
             else:
                 # any field we have passed as a dict for "extra" we assume should override
+                extra = dict(extra)
                 post_updates = {k: extra.pop(k) for k in moved_subparams if k in extra}
+
                 if isinstance(post, CNMFPostprocessParams):
                     post = post.replace(**post_updates)
                 else:  # both dicts - check for conflicts
+                    post = dict(post)
                     for subp, val in post_updates.items():
                         if subp in post:
                             raise ValueError(f'Conflicting subkeys: {subp} present in both cnmf_extra and cnmf_post')
                         else:
                             post[subp] = val
 
-        if post_missing and isinstance(post, dict):
-            post = CNMFPostprocessParams(**post)
-        data['cnmf_post'] = post
+            if post_missing and isinstance(post, dict):
+                post = CNMFPostprocessParams(**post)
+            
+            data = dict(data)
+            data['cnmf_post'] = post
+            if 'cnmf_extra' in data and isinstance(extra, dict):  # replace with version with keys potentially removed
+                data['cnmf_extra'] = extra
+
+        return data
 
 
     def __setstate__(self, state: dict[str, Any]):
         """Handle compatibility when unpickling"""
-        actual_state = state.get('__dict__', state)
-        self._handle_moved_cnmf_extra_params(actual_state)
+        if '__dict__' in state:
+            state['__dict__'] = self._move_cnmf_extra_params(state['__dict__'])
+        else:
+            state = self._move_cnmf_extra_params(state)
+
         super().__setstate__(state)
  
 
@@ -747,22 +867,22 @@ class SessionAnalysisParams(UpToEvalParamStruct):
     @classmethod
     def from_cnmf_params(cls,
         cnmf: params.CNMFParams,
-        conversion: ConversionParams = ConversionParams(),
-        suite2p_register: Suite2pRegistrationParams = Suite2pRegistrationParams(),
-        mcorr_extra: McorrParamsExtra = McorrParamsExtra(),
-        transposition: TranspositionParams = TranspositionParams(),
-        cnmf_extra: CNMFParamsExtra = CNMFParamsExtra(),
-        cnmf_post: CNMFPostprocessParams = CNMFPostprocessParams(),
-        dff: DffParams = DffParams(),
-        eval_extra: EvalParamsExtra = EvalParamsExtra()
+        conversion: ConversionParams | None = None,
+        suite2p_register: Suite2pRegistrationParams | None = None,
+        mcorr_extra: McorrParamsExtra | None = None,
+        transposition: TranspositionParams | None = None,
+        cnmf_extra: CNMFParamsExtra | None = None,
+        cnmf_post: CNMFPostprocessParams | None = None,
+        dff: DffParams | None = None,
+        eval_extra: EvalParamsExtra | None = None
         ):
 
         obj = cls(
-            conversion=conversion,
+            conversion=conversion or ConversionParams(),
             motion=cnmf.motion,
-            suite2p_register=suite2p_register,
-            mcorr_extra=mcorr_extra,
-            transposition=transposition,
+            suite2p_register=suite2p_register or Suite2pRegistrationParams(),
+            mcorr_extra=mcorr_extra or McorrParamsExtra(),
+            transposition=transposition or TranspositionParams(),
             data=cnmf.data,
             patch=cnmf.patch,
             preprocess=cnmf.preprocess,
@@ -772,11 +892,11 @@ class SessionAnalysisParams(UpToEvalParamStruct):
             merging=cnmf.merging,
             online=cnmf.online,
             ring_CNN=cnmf.ring_CNN,
-            cnmf_extra=cnmf_extra,
-            cnmf_post=cnmf_post,
-            dff=dff,
+            cnmf_extra=cnmf_extra or CNMFParamsExtra(),
+            cnmf_post=cnmf_post or CNMFPostprocessParams(),
+            dff=dff or DffParams(),
             quality=cnmf.quality,
-            eval_extra=eval_extra
+            eval_extra=eval_extra or EvalParamsExtra()
         )
 
         obj._cnmf = cnmf
@@ -808,12 +928,6 @@ class SessionAnalysisParams(UpToEvalParamStruct):
         )
 
 
-    def _update_refs_to_cnmf_params(self):
-        """Ensure all GroupParams fields refer to a sub-object of self._cnmf"""
-        for group in self._cnmf.groups:
-            setattr(self, group, getattr(self._cnmf, group))
-
-
     def get_first_nonmatching_stage(self, other: 'SessionAnalysisParams', metadata: dict[str, Any]) -> AnalysisStage:
         """Just identify the first invalid/nonmatching stage compared to another params object"""
         for stage_num in range(int(AnalysisStage.START) + 1, int(AnalysisStage.FINAL)):
@@ -838,7 +952,7 @@ class SessionAnalysisParams(UpToEvalParamStruct):
         stage = AnalysisStage.START
         new_params = deepcopy(self)
         invalid_stage: Optional[AnalysisStage] = None
-        changes = dict(changes)
+        changes = {key: deepcopy(val) for key, val in changes.items()}  # deepcopy and convert to dict
 
         # automatic additional changes - if this gets too complex should move to another function or rethink
         # if turning on suite2p registration, ensure we also use int16
@@ -850,45 +964,45 @@ class SessionAnalysisParams(UpToEvalParamStruct):
             else:
                 changes['conversion']['dtype'] = 'int16'
                 logging.info('Added {"conversion": {"dtype": "int16"}} to params for Suite2p registration compatibility')
-        
-        # if changing from int16, make sure we are not already using suite2p registration
-        elif (
-            self.mcorr_extra.use_suite2p and 'conversion' in changes and
-            'dtype' in changes['conversion'] and (dt := np.dtype(changes['conversion']['dtype'])) != np.int16):
-            raise ValueError('Cannot change conversion dtype except to int16 if using Suite2p registration')
 
         while stage < AnalysisStage.FINAL:
             stage = AnalysisStage(stage + 1)
 
             stage_cnmf_updates: dict[str, dict[str, Any]] = {}
 
-            for key in stage_only_params[stage].model_fields.keys() & changes.keys():
+            for key, field_name in stage_only_params[stage].group_names().items():
+                if key not in changes:
+                    continue
                 change_subparams = changes.pop(key)
                 if not isinstance(change_subparams, dict):
                     raise TypeError('Changes should always be dicts to avoid replacing non-specified params')
 
-                curr_subparams: Union[params.GroupParams, StageParams] = getattr(new_params, key)
+                # use the stored field, e.g. mcorr_extra_raw rather than mcorr_extra, so automatic values stay automatic
+                curr_subparams: Union[params.GroupParams, StageParams] = getattr(new_params, field_name)
                 if isinstance(curr_subparams, params.GroupParams):
                     # update _cnmf field with this at end
                     stage_cnmf_updates[key] = change_subparams
                 else:
                     # set new_params attribute to an updated copy
                     new_subparams = curr_subparams.replace(**change_subparams)
-                    setattr(new_params, key, new_subparams)
+                    setattr(new_params, field_name, new_subparams)
 
             if stage_cnmf_updates:
                 new_params._cnmf.change_params(stage_cnmf_updates)
+                # update new_params.<cnmf_group> to refer to new_params._cnmf.<cnmf_group>
+                for group in stage_cnmf_updates:
+                    setattr(new_params, group, getattr(new_params._cnmf, group))
 
             if invalid_stage is None and not self.do_params_match(new_params, metadata=metadata, stage=stage, ignore_prereq_stages=True):
                 invalid_stage = stage
 
-        # update new_params.<cnmf_group> to refer to new_params._cnmf.<cnmf_group>
-        # this could be done automatically with a property maybe, but I think for now this is cleaner
-        # to also allow the class to be instantiated by pydantic from a combined nested dict.
-        new_params._update_refs_to_cnmf_params()
-
         if changes:
             raise RuntimeError('These groups in change dict did not match: ' + ', '.join(changes.keys()))
+
+        # check cross-group validity - if too complex, should move to its own function
+        # suite2p is incompatibly with any conversion type except int16
+        if new_params.mcorr_extra.use_suite2p and np.dtype(new_params.conversion.dtype) != np.int16:
+            raise ValueError('Suite2p registration is incompatible with non-int16 conversion dtype')
 
         return new_params, invalid_stage
 
@@ -900,8 +1014,8 @@ class SessionAnalysisParams(UpToEvalParamStruct):
         (used if full params were not saved in an accompanying JSON flie)
         """
         cnmf_params = load_params_from_cnmf_h5(path_hdf5)
-        # convert to actual dict of dicts so it will be accepted by change_params_and_get_stage_to_invalidate
-        dict_of_dicts = {group: {**getattr(cnmf_params, group)} for group in cnmf_params.groups}
+        # convert to dict of dicts so it will be accepted by change_params_and_get_stage_to_invalidate
+        dict_of_dicts = cnmf_params.to_dict_roundtrip()
         return self.change_params_and_get_stage_to_invalidate(dict_of_dicts, metadata=metadata)
 
     
@@ -1088,7 +1202,8 @@ def round_to_odd(x: Union[float, np.ndarray]):
     if isinstance(x, np.ndarray):
         return np.vectorize(round_to_odd)(x)
     
-    return round((x - 1) / 2) * 2 + 1
+    # use floor(x/2) rather than round((x-1)/2) to avoid alternating rounding even numbers up vs. down
+    return math.floor(x / 2) * 2 + 1
 
 
 # more utilities for loading

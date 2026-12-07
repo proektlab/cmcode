@@ -32,6 +32,13 @@ from cmcode.remote import host_info
 from cmcode.remote.host_info import HostInfo, NetworkInfo
 from cmcode.util import paths
 
+# Helper modules whose fixtures are shared by several test modules. Registering them here makes their
+# fixtures available everywhere without importing them (importing fixtures trips ruff's redefinition check).
+# Plain helpers from these modules (and from tests/helpers.py) are imported as usual.
+pytest_plugins = [
+    'tests.unit.caiman_params_helpers',
+]
+
 IS_WINDOWS = sys.platform == 'win32'
 
 

@@ -90,40 +90,6 @@ def save_contour_plot_as_pdf(fig: Figure, filename):
     fig.savefig(filename)
 
 
-def get_projection_name(seed_params: cmp.SeedParams) -> str:
-    """
-    Make a string to identify the type of projection
-    (like get_spatial_seed_name but ignores parameters only used for identifying neurons)
-    """
-    proj_name = seed_params.type
-    if seed_params.blur_size > 1:
-        proj_name += f'_blur_{seed_params.blur_size}'
-    if seed_params.norm_medw is not None:
-        proj_name += f'_medw_{seed_params.norm_medw}'
-    
-    return proj_name
-
-
-def get_spatial_seed_name(seed_params: cmp.SeedParams) -> str:
-    """Make a string to identify the type of seed (used as filename)"""
-    proj_name = get_projection_name(seed_params)
-
-    Ain_name = f'Ain_caiman_from_{proj_name}'
-    if seed_params.use_cellpose:
-        Ain_name += '_cellpose'  # don't encode other params in filename, we have params file
-    else:
-        if seed_params.gSig is not None:  # just leave out of name if default
-            gSig = seed_params.gSig
-            if isinstance(gSig, int) or not hasattr(gSig, '__len__'):
-                gSig = [gSig]
-            else:
-                gSig = list(gSig)
-            Ain_name += '_gSig_' + ','.join(str(gs) for gs in gSig)
-
-        if seed_params.blur_gSig_multiple is not None:
-            Ain_name += f'_blurmult_{seed_params.blur_gSig_multiple:.2f}'
-    return Ain_name
-
 
 def get_batch_for_session(mouse_id: Union[int, str], sess_id: Union[int, str], rec_type='learning_ppc',
                           tag: Optional[str] = None, data_dir: Optional[str] = None, create=True) -> MescoreBatch:
@@ -750,7 +716,9 @@ class SessionAnalysis:
         # update indices if necessary
         params = self.params
         motion_params = params.motion
-        if params.mcorr_extra.indices_exclude_fringe:
+        exclude_fringe = params.mcorr_extra.indices_exclude_fringe
+        assert exclude_fringe is not None, 'McorrParamStruct.mcorr_extra should resolve indices_exclude_fringe'
+        if exclude_fringe:
             new_indices = mcorr.compute_adjusted_indices(params)
             if new_indices is not None:
                 logging.info(f'Changing indices to {new_indices} to avoid dead pixels')
@@ -1479,7 +1447,7 @@ class SessionAnalysis:
         # infer name of spatial seed, if using
         seed_params = self.params.cnmf_extra.seed_params
         if seed_params.type != 'none':
-            Ain_name = get_spatial_seed_name(seed_params)
+            Ain_name = seed_params.get_spatial_seed_name()
         else:
             Ain_name = None
 
@@ -1770,7 +1738,7 @@ class SessionAnalysis:
             except FileNotFoundError:
                 pass
             else:
-                if self.params.do_params_match(old_eval_params, self.metadata, stage=cmp.AnalysisStage.EVAL, exclude_quality=False):
+                if self.params.do_params_match(old_eval_params, self.metadata, stage=cmp.AnalysisStage.EVAL):
                     
                     # reload CNMF object if necessary (if eval was previously invalidated)
                     est = self.cnmf_fit.estimates
@@ -1821,8 +1789,7 @@ class SessionAnalysis:
 
 
     def get_gridsearch_diffs(
-        self, batch: Optional[MescoreBatch] = None, params_to_exclude: Optional[Container[str]] = None, exclude_quality=True
-        ) -> pd.DataFrame:
+        self, batch: Optional[MescoreBatch] = None, params_to_exclude: Optional[Container[str]] = None) -> pd.DataFrame:
         """
         Get table of parameter differences between all the gridsearch runs that have been run so far
         as well as the current parameter values.
@@ -1843,8 +1810,7 @@ class SessionAnalysis:
         # iterate through and build list of params that differ from current ones
         for ind in sub_df.index:
             params = cmp.load_params_from_batch_item(sub_df.loc[ind, :])
-            differing_params.update(self.params.get_differing_params(
-                params, metadata=self.metadata, params_to_exclude=params_to_exclude, exclude_quality=exclude_quality))
+            differing_params.update(self.params.get_differing_params(params, metadata=self.metadata, params_to_exclude=params_to_exclude))
             params_objs.append(params)
 
         # now make a dataframe of the differences
@@ -1940,6 +1906,11 @@ class SessionAnalysis:
             # load partial params from CNMF object
             logging.info('CNMF params file not found - assuming params not specified in the CNMF object match current params.')
             self.update_params(cnmf_path)
+
+            # also update seed params from Ain_path, if possible
+            if isinstance(row.params, Mapping) and (seed_filename := row.params.get('Ain_path')) is not None:
+                seed_params = cmp.SeedParams.read_seed_params_from_path(seed_filename)
+                self.update_params({'cnmf_extra': {'seed_params': seed_params}})
 
         # try loading or running prerequisites to fill in invalidated data
         try:
