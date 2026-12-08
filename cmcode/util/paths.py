@@ -404,17 +404,16 @@ def add_timestamp_to_path(path: str) -> str:
 
 
 @contextmanager
-def linked_timestamped_path(path: str) -> Generator[str, None, None]:
+def linked_path(path: str | Path, link_path: str | Path) -> Generator[None, None, None]:
     """
-    Hard-link a version of the path with the timestamp added and delete the link
+    Hard-link link_path to point to path and delete the link
     when the context manager exits. This is useful for some caiman function(s)
     (motion correction) that determine the output path based on the input.
     """
-    link_path = add_timestamp_to_path(path)
     os.link(src=path, dst=link_path)
     
     try:
-        yield link_path
+        yield
     finally:
         try:
             os.unlink(link_path)

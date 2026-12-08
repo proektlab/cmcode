@@ -4,7 +4,6 @@ import logging
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath, PurePath
 import sys
-from typing import assert_type
 
 import numpy as np
 import pytest
@@ -127,7 +126,7 @@ class TestEquivalentPaths:
         assert mapping.try_split(path) is None
 
     def test_try_split_keeps_flavor_when_requested(self, mapping):
-        root, rel = mapping.try_split('Y:\\a\\b', posix_relpath=False)
+        _root, rel = mapping.try_split('Y:\\a\\b', posix_relpath=False)
         assert isinstance(rel, PureWindowsPath)
         assert rel == PureWindowsPath('a/b')
 
@@ -389,24 +388,23 @@ class TestTimestamps:
         assert len(paths.get_all_timestamped_files(stamped_dir, 'res_%{dt}.npy')) == 3
 
 
-class TestLinkedTimestampedPath:
+class TestLinkedPath:
     @pytest.fixture
     def source(self, tmp_path):
         src = tmp_path / 'movie.tif'
         src.write_bytes(b'data')
         return src
 
-    def test_link_exists_inside_and_removed_after(self, frozen_now, source):
-        with paths.linked_timestamped_path(str(source)) as link:
-            assert link == str(source.parent / f'movie_{FIXED_STAMP}.tif')
+    def test_link_exists_inside_and_removed_after(self, source):
+        link = str(source.parent / 'movie2.tif')
+        with paths.linked_path(source, link):
             assert os.path.samefile(link, source)
             assert Path(link).read_bytes() == b'data'
         assert not os.path.exists(link)
         assert source.exists()
 
-    def test_link_removed_on_exception(self, frozen_now, source):
-        link_path = source.parent / f'movie_{FIXED_STAMP}.tif'
-        with pytest.raises(RuntimeError):
-            with paths.linked_timestamped_path(str(source)):
-                raise RuntimeError('fail inside')
+    def test_link_removed_on_exception(self, source):
+        link_path = source.parent / 'movie2.tif'
+        with pytest.raises(RuntimeError), paths.linked_path(source, link_path):
+            raise RuntimeError('fail inside')
         assert not link_path.exists()

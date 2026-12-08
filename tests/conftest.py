@@ -21,6 +21,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from socket import gethostname
 import sys
+from types import SimpleNamespace
 from typing import Protocol
 
 import numpy as np
@@ -28,6 +29,7 @@ from numpy.typing import DTypeLike
 import pytest
 from scipy import sparse
 
+from cmcode import caiman_analysis as cma
 from cmcode.remote import host_info
 from cmcode.remote.host_info import HostInfo, NetworkInfo
 from cmcode.util import paths
@@ -66,6 +68,12 @@ def no_root_data_dir(monkeypatch: pytest.MonkeyPatch):
 def no_root_mappings(monkeypatch: pytest.MonkeyPatch):
     """Clear root mappings for the duration of the test"""
     monkeypatch.setattr(paths, '_root_mappings', ())
+
+
+@pytest.fixture
+def fake_cluster(monkeypatch: pytest.MonkeyPatch):
+    """The global cluster (cma.cluster) starts a real one on first access; replace it with a stub that has no dview"""
+    monkeypatch.setattr(cma, 'cluster', SimpleNamespace(dview=None, ncores=1))
 
 
 @pytest.fixture

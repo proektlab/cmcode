@@ -825,7 +825,7 @@ class SessionAnalysis:
             'mcorr_extra': {'use_suite2p': mc_result.suite2p_reg_params is not None}
         }
         if mc_result.suite2p_reg_params is not None:
-            param_changes['register_suite2p'] = asdict(mc_result.suite2p_reg_params)
+            param_changes['suite2p_register'] = asdict(mc_result.suite2p_reg_params)
 
         self.update_params(param_changes)
 
