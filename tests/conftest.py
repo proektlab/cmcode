@@ -38,6 +38,7 @@ from cmcode.util import paths
 # fixtures available everywhere without importing them (importing fixtures trips ruff's redefinition check).
 # Plain helpers from these modules (and from tests/helpers.py) are imported as usual.
 pytest_plugins = [
+    'tests.unit.caiman_analysis_helpers',
     'tests.unit.caiman_params_helpers',
 ]
 

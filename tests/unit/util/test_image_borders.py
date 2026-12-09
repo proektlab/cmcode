@@ -8,15 +8,12 @@ import pytest
 
 from cmcode.util.image import BorderSpec, BorderedImage
 
+from tests.helpers import identity_maps
+
 
 def sides(bs: BorderSpec) -> tuple[float, float, float, float]:
     """(left, right, top, bottom) subpixel values"""
     return (bs.left_subpix, bs.right_subpix, bs.top_subpix, bs.bottom_subpix)
-
-
-def identity_maps(shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
-    y, x = np.indices(shape, dtype=np.float32)
-    return x, y
 
 
 class TestConstruction:
@@ -77,14 +74,14 @@ class TestPickling:
 class TestComparison:
     def test_equality(self):
         assert BorderSpec(1, 2, 3, 4) == BorderSpec(1, 2, 3, 4)
-        assert not (BorderSpec(1, 2, 3, 4) == BorderSpec(1, 2, 3, 5))
+        assert not (BorderSpec(1, 2, 3, 4) == BorderSpec(1, 2, 3, 5))  # ruff: ignore[negate-equal-op]
         assert BorderSpec.equal(2) == 2
 
     def test_equal_objects_hash_equal(self):
         assert hash(BorderSpec(1, 2, 3, 4)) == hash(BorderSpec(1., 2., 3., 4.))
 
     def test_unsupported_type(self):
-        assert not (BorderSpec() == 'a')
+        assert not (BorderSpec() == 'a')  # ruff: ignore[negate-equal-op]
 
     def test_not_equal_is_negation_of_equal(self):
         assert BorderSpec(1, 2, 3, 4) != BorderSpec(1, 2, 3, 5)
@@ -182,30 +179,95 @@ class TestGeometry:
         assert not BorderSpec(1, 2, 0, 0).is_center_nonempty((3, 3))
 
     def test_center_point(self):
-        # rows 1..6 and columns 2..15 remain; center is in continuous coordinates (pixel i spans [i, i+1))
-        assert BorderSpec(left=2, right=4, top=1, bottom=3).center_point((10, 20)) == (4.0, 9.0)
+        # rows 1..6 and columns 2..15 remain; center is in pixel-center coordinates (pixel i spans [i - 0.5, i + 0.5])
+        assert BorderSpec(left=2, right=4, top=1, bottom=3).center_point((10, 20)) == (3.5, 8.5)
+
+    def test_center_point_of_single_pixel(self):
+        assert BorderSpec.equal(0).center_point((1, 1)) == (0.0, 0.0)
+
+
+class TestExcludesPoints:
+    """Points are (Y, X) in pixel-center coordinates: pixel i spans [i - 0.5, i + 0.5]"""
+    SHAPE = (10, 12)
+
+    @pytest.mark.parametrize('point, excluded', [
+        ((0.49, 5), True), ((0.5, 5), False),     # top
+        ((8.5, 5), False), ((8.51, 5), True),     # bottom (shape[0] - 1.5)
+        ((5, 0.49), True), ((5, 0.5), False),     # left
+        ((5, 10.5), False), ((5, 10.51), True),   # right (shape[1] - 1.5)
+    ])
+    def test_docstring_example(self, point, excluded):
+        """With a border of 1, points < 0.5 or > shape - 1.5 are excluded (boundaries themselves are kept)"""
+        assert BorderSpec.equal(1).excludes_points(self.SHAPE, np.array([point])).tolist() == [excluded]
+
+    def test_zero_border_keeps_whole_image(self):
+        points = np.array([[-0.5, -0.5], [9.5, 11.5], [-0.51, 0], [0, 11.51]])
+        np.testing.assert_array_equal(BorderSpec.equal(0).excludes_points(self.SHAPE, points), [False, False, True, True])
+
+    @pytest.mark.parametrize('border', [
+        BorderSpec(1, 2, 3, 0),
+        BorderSpec(left=5, right=5),  # overlapping borders
+        BorderSpec.maximal((10, 12)),
+    ])
+    def test_pixel_centers_consistent_with_slices(self, border):
+        """Every pixel center is excluded exactly when the pixel is outside border.slices"""
+        ys, xs = np.mgrid[:self.SHAPE[0], :self.SHAPE[1]]
+        points = np.stack([ys, xs], axis=-1).astype(float)
+        inside = np.zeros(self.SHAPE, dtype=bool)
+        inside[border.slices(self.SHAPE)] = True
+        np.testing.assert_array_equal(border.excludes_points(self.SHAPE, points), ~inside)
+
+    def test_subpixel_border_rounds_up(self):
+        """As with slices, a fractional border excludes the whole pixel"""
+        assert BorderSpec(top=0.3).excludes_points(self.SHAPE, np.array([[0., 5.]])).tolist() == [True]
+
+    def test_dim_axis(self):
+        points = np.array([[0., 5.], [5., 5.], [5., 11.]])
+        expected = [True, False, True]
+        bs = BorderSpec.equal(1)
+        np.testing.assert_array_equal(bs.excludes_points(self.SHAPE, points.T, dim_axis=0), expected)
+        np.testing.assert_array_equal(bs.excludes_points(self.SHAPE, points.T.tolist(), dim_axis=0), expected)
+
+    def test_output_drops_dim_axis(self):
+        points = np.full((3, 4, 2), 5.)
+        assert BorderSpec.equal(1).excludes_points(self.SHAPE, points).shape == (3, 4)
+
+    def test_wrong_size_along_dim_axis_raises(self):
+        with pytest.raises(TypeError):
+            BorderSpec.equal(1).excludes_points(self.SHAPE, np.zeros((2, 3)))
 
 
 class TestAroundPoint:
     @pytest.mark.parametrize('center, edge_behavior, source, dest', [
         # (center_point, edge_behavior, source (l, r, t, b), dest (l, r, t, b)), shape (10, 10), center shape (4, 4)
-        ((5, 5), 'shift', (3, 3, 3, 3), (0, 0, 0, 0)),
-        ((5, 5), 'clip', (3, 3, 3, 3), (0, 0, 0, 0)),
-        ((1, 1), 'shift', (0, 6, 0, 6), (0, 0, 0, 0)),
-        ((1, 1), 'clip', (0, 7, 0, 7), (1, 0, 1, 0)),
-        ((8.6, 9), 'shift', (6, 0, 6, 0), (0, 0, 0, 0)),  # y center rounds to 9
-        ((9, 9), 'clip', (7, 0, 7, 0), (0, 1, 0, 1)),
+        # centers are in pixel-center coordinates, so a 4-pixel window is centered exactly on a half-integer
+        ((4.5, 4.5), 'shift', (3, 3, 3, 3), (0, 0, 0, 0)),  # center of the image
+        ((4.5, 4.5), 'clip', (3, 3, 3, 3), (0, 0, 0, 0)),
+        ((0.5, 0.5), 'shift', (0, 6, 0, 6), (0, 0, 0, 0)),
+        ((0.5, 0.5), 'clip', (0, 7, 0, 7), (1, 0, 1, 0)),
+        ((8.1, 8.5), 'shift', (6, 0, 6, 0), (0, 0, 0, 0)),  # y window start rounds from 6.6 to 7, then is shifted back
+        ((8.5, 8.5), 'clip', (7, 0, 7, 0), (0, 1, 0, 1)),
     ])
     def test_cases(self, center, edge_behavior, source, dest):
         src, dst = BorderSpec.around_point((10, 10), center_point=center, center_shape=(4, 4), edge_behavior=edge_behavior)
         assert sides(src) == source
         assert sides(dst) == dest
 
+    def test_odd_center_shape_centered_on_pixel(self):
+        src, dst = BorderSpec.around_point((10, 10), center_point=(5, 2), center_shape=(3, 3))
+        assert sides(src) == (1, 6, 4, 3)  # rows 4..6, columns 1..3
+        assert dst == 0
+
     @pytest.mark.parametrize('edge_behavior', ['shift', 'clip'])
     def test_center_shape_larger_than_image(self, edge_behavior):
-        src, dst = BorderSpec.around_point((4, 4), center_point=(2, 2), center_shape=(6, 6), edge_behavior=edge_behavior)
+        src, dst = BorderSpec.around_point((4, 4), center_point=(1.5, 1.5), center_shape=(6, 6), edge_behavior=edge_behavior)
         assert sides(src) == (0, 0, 0, 0)
         assert sides(dst) == (1, 1, 1, 1)
+
+    def test_window_moves_with_center(self):
+        """Moving the center by one pixel moves the window by one pixel"""
+        starts = [BorderSpec.around_point((12, 12), (c, c), (4, 4))[0].top for c in range(3, 8)]
+        np.testing.assert_array_equal(np.diff(starts), 1)
 
     def test_invalid_edge_behavior(self):
         with pytest.raises(ValueError):

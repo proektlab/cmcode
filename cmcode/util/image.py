@@ -214,9 +214,9 @@ class BorderSpec:
 
     # center-related methods
     def center_point(self, shape: tuple[int, int]) -> tuple[float, float]:
-        """(Y, X) point in the center of borders, for a given shape"""
-        y_center = (self.top_subpix + shape[0] - self.bottom_subpix) / 2
-        x_center = (self.left_subpix + shape[1] - self.right_subpix) / 2
+        """(Y, X) point in the center of borders, for a given shape (where 0 = center of first pixel)"""
+        y_center = (self.top_subpix + shape[0] - self.bottom_subpix) / 2 - 0.5
+        x_center = (self.left_subpix + shape[1] - self.right_subpix) / 2 - 0.5
         return y_center, x_center
 
     @classmethod
@@ -240,8 +240,6 @@ class BorderSpec:
             returns ((source_start, source_end), (dest_start, dest_end)) for the given dimension
             (where start and end refer to the amount to clip from each side, not indices)
             """
-            center_coord = round(center_point[dim])
-
             if center_shape[dim] >= shape[dim] and edge_behavior == 'shift':
                 # use 0 border for source and center in dest
                 source_start = source_end = 0
@@ -250,7 +248,7 @@ class BorderSpec:
                 dest_end = to_clip_in_dest - dest_start
             else:
                 dest_start = dest_end = 0
-                source_start = center_coord - center_shape[dim] // 2
+                source_start = math.floor(center_point[dim] - center_shape[dim] / 2 + 1)
                 source_end = shape[dim] - center_shape[dim] - source_start
 
                 # shift or clip to fit if necessary
@@ -290,7 +288,7 @@ class BorderSpec:
     def centered_square(
         self, shape: tuple[int, int], size: int, edge_behavior: Literal['shift', 'clip'] = 'shift') -> tuple[Self, Self]:
         """
-        Get a square centered on the centered of this border, if possible, or shifted to stay within bounds
+        Get a square centered on the center of this border, if possible, or shifted to stay within bounds
         Returns (source_border, dest_border) (2nd output is a border for a destination image of size (size, size))
         """
         center = self.center_point(shape)
@@ -344,6 +342,27 @@ class BorderSpec:
         mask = np.zeros(shape, dtype=np.bool_)
         mask[self.slices(shape)] = True
         return mask.ravel(order=order)
+
+    def excludes_points(
+        self, shape: tuple[int, int], points: onp.ArrayND[np.floating], dim_axis=-1) -> onp.ArrayND[np.bool_]:
+        """
+        Returns a mask for whether each given (Y/X) point is outside the border (points must have shape 2 along dim_axis)
+        Note, a value of 0 is in the *middle* of the first pixel; a value of shape[0]-1 is in the middle of the last pixel.
+        So e.g. with a border of 1, points < 0.5 or > shape[0]-1.5 would be excluded.
+        """
+        points = np.asarray(points)
+        if points.shape[dim_axis] != 2:
+            raise TypeError('points must have shape 2 along dim_axis')
+        
+        y_vals = np.take(points, 0, axis=dim_axis)
+        x_vals = np.take(points, 1, axis=dim_axis)
+
+        excluded_top = y_vals < self.top - 0.5
+        excluded_bottom = y_vals > shape[0] - self.bottom - 0.5
+        excluded_left = x_vals < self.left - 0.5
+        excluded_right = x_vals > shape[1] - self.right - 0.5
+        return excluded_top | excluded_bottom | excluded_left | excluded_right
+
 
 @dataclass(frozen=True)
 class BorderedImage:

@@ -112,9 +112,9 @@ def get_sess_ids_and_trial_numbers_from_files(
     return sess_ids, trial_numbers, np.array([m is not None for m in trial_number_maybe_matches], dtype=bool)
 
 
-def find_sess_sbx_files(mouse_id: Union[int, str], sess_id: Union[Integral, Sequence[Integral]],
-                        trials_to_include: Union[Optional[Sequence[int]], Sequence[Optional[Sequence[int]]]] = None,
-                        trials_to_exclude: Union[Optional[Sequence[int]], Sequence[Optional[Sequence[int]]]] = None,
+def find_sess_sbx_files(mouse_id: int | str, sess_id: Integral | Sequence[Integral],
+                        trials_to_include: Sequence[int] | Sequence[Sequence[int] | None] | None = None,
+                        trials_to_exclude: Sequence[int] | Sequence[Sequence[int] | None] | None = None,
                         rec_type: str = 'learning_ppc', remove_ext: bool = False
                         ) -> tuple[list[str], onp.Array1D[np.integer], onp.Array1D[np.integer]]:
     """

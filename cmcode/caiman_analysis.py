@@ -4,7 +4,7 @@ from collections.abc import Container, Iterable, Sequence, Mapping
 from copy import copy
 from dataclasses import asdict, replace
 from datetime import date, datetime
-from functools import lru_cache, partial
+from functools import partial
 import json
 import logging
 import math
@@ -129,12 +129,12 @@ class SessionAnalysis:
     PATH_FIELDS = ('image_dir', 'data_dir', 'sbx_files', 'plane_tifs',
                    'mc_result', 'mmap_file_transposed', 'cnmf_fit2_filename', 'cnmf_fit_filename')
 
-    def __init__(self, mouse_id: Union[int, str] = 0, sess_id=0,
-                 trials_to_include: Union[Optional[Sequence[int]], Sequence[Optional[Sequence[int]]]] = None, *,
-                 rec_type='learning_ppc', tag: Optional[str] = None, loaded_info: Optional[dict[str, Any]] = None,
-                 sess_filename: Optional[str] = None, param_overrides: Optional[dict[str, dict[str, Any]]] = None,
-                 trials_to_exclude: Union[Optional[Sequence[int]], Sequence[Optional[Sequence[int]]]] = None,
-                 downsample_factor: Optional[int] = None, source_sessions: Optional[Sequence[int]] = None):
+    def __init__(self, mouse_id: int | str = 0, sess_id: int = 0,
+                 trials_to_include: Sequence[int] | Sequence[Sequence[int] | None] | None = None, *,
+                 rec_type='learning_ppc', tag: str | None = None, loaded_info: dict[str, Any] | None = None,
+                 sess_filename: str | None = None, param_overrides: dict[str, dict[str, Any]] | None = None,
+                 trials_to_exclude: Sequence[int] | Sequence[Sequence[int] | None] | None = None,
+                 downsample_factor: int | None = None, source_sessions: Sequence[int] | None = None):
         """
         Make an object to manage analyzing one session (or part of a session, if trials_to_include is given)
         If loaded_info is not none, ignores all other arguments and constructs from the passed dict.
@@ -176,14 +176,12 @@ class SessionAnalysis:
             self.rec_type: str = rec_type
 
             # potentially multiple sessions that are being concatenated
-            if source_sessions is None:
-                source_sessions = [sess_id]
-            elif len(source_sessions) == 0:
+            self.source_sessions = [sess_id] if source_sessions is None else source_sessions
+            
+            if len(self.source_sessions) == 0:
                 raise ValueError('Source sessions cannot be empty')
-            elif source_sessions[0] != sess_id:
+            elif self.source_sessions[0] != sess_id:
                 logging.warning('First source session does not match sess_id - this could be confusing!')
-
-            self.source_sessions: Sequence[int] = source_sessions
             
             # get mouse-specific overrides
             mouse_params = get_mouse_params(self.mouse_id)
@@ -194,18 +192,21 @@ class SessionAnalysis:
 
             # annoyingly we have to apply any snr_type override here as a special case so we have it for make_cnmf_params
             snr_type = None
-            for params_dict in [param_overrides, mouse_params]:
+            for params_dict in [mouse_params, param_overrides]:
                 if 'eval_extra' in params_dict and 'snr_type' in params_dict['eval_extra']:
                     snr_type = params_dict['eval_extra']['snr_type']
 
             self.data_dir = paths.get_processed_dir(self.mouse_id, rec_type=rec_type, create_if_not_found=True)
             self.sbx_files, self.source_session_per_trial, self.trial_numbers = find_sess_sbx_files(
-                mouse_id, self.source_sessions, trials_to_include=trials_to_include, trials_to_exclude=trials_to_exclude, rec_type=rec_type, remove_ext=True)
+                mouse_id, sess_id if source_sessions is None else source_sessions,  # here we use scalar sess_id so that flat trials to include/exclude work
+                trials_to_include=trials_to_include, trials_to_exclude=trials_to_exclude, rec_type=rec_type, remove_ext=True)
 
             if len(self.sbx_files) > 0:
-                logging.info('Files found:\n' +
-                              str(self.sbx_files) if len(self.sbx_files) < 5 else 
-                              f'[{self.sbx_files[0]}, {self.sbx_files[1]}, ..., {self.sbx_files[-2]}, {self.sbx_files[-1]}]')
+                if len(self.sbx_files) < 5:
+                    file_list_str = str(self.sbx_files)
+                else:
+                    file_list_str = f'[{self.sbx_files[0]}, {self.sbx_files[1]}, ..., {self.sbx_files[-2]}, {self.sbx_files[-1]}]'
+                logging.info('Files found:\n' + file_list_str)
             else:
                 raise RuntimeError(NO_FILES_MSG)
 
@@ -363,24 +364,58 @@ class SessionAnalysis:
 
     #--------------------------- PARAMS/STAGE/DATA FILE MANAGEMENT-----------------------------#
 
+    def stage_has_data(self, stage: AnalysisStage) -> bool:
+        """Determine whether the given stage has data available (irrespective of previous ones)"""
+        match stage:
+            case AnalysisStage.START:
+                return True
+            case AnalysisStage.CONVERT:
+                return self.plane_tifs is not None
+            case AnalysisStage.MCORR:
+                return self.mc_result is not None
+            case AnalysisStage.TRANSPOSE:
+                return self.mmap_file_transposed is not None
+            case AnalysisStage.CNMF:
+                return self.cnmf_uuid is not None
+            case AnalysisStage.CNMF_POST:
+                return self.cnmf_fit is not None
+            case AnalysisStage.DFF:
+                return (self.cnmf_fit is not None and self.cnmf_fit.estimates.F_dff is not None and
+                    self.cnmf_fit.estimates.F_dff_denoised is not None)
+            case AnalysisStage.EVAL:
+                return self.cnmf_fit is not None and self.cnmf_fit.estimates.idx_components_eval is not None
+            case AnalysisStage.FINAL:
+                return self.stage_has_data(AnalysisStage.DFF) and self.stage_has_data(AnalysisStage.EVAL)
+
     @property
     def last_valid_stage(self) -> AnalysisStage:
-        if self.plane_tifs is None:
-            return AnalysisStage.START
-        if self.mc_result is None:
-            return AnalysisStage.CONVERT
-        if self.mmap_file_transposed is None:
-            return AnalysisStage.MCORR
-        if self.cnmf_uuid is None:
-            return AnalysisStage.TRANSPOSE
-        if self.cnmf_fit is None:
-            return AnalysisStage.CNMF
-        if self.cnmf_fit.estimates.F_dff_denoised is None:
-            return AnalysisStage.CNMF_POST
-        if self.cnmf_fit.estimates.idx_components_eval is None:
-            return AnalysisStage.DFF
-        return AnalysisStage.EVAL
-    
+        """Return last stage that such that all stages up to that stage (inclusive) have data"""
+        for stage in range(AnalysisStage.START + 1, AnalysisStage.DFF):
+            if not self.stage_has_data(AnalysisStage(stage)):
+                return AnalysisStage(stage-1)
+        
+        # treat DFF and EVAL separately since they're independent
+        has_dff = self.stage_has_data(AnalysisStage.DFF)
+        has_eval = self.stage_has_data(AnalysisStage.EVAL)
+
+        if has_dff:
+            if has_eval:
+                return AnalysisStage.FINAL
+            else:
+                return AnalysisStage.DFF
+        else:
+            if has_eval:
+                return AnalysisStage.EVAL
+            else:
+                return AnalysisStage.CNMF_POST
+
+    @property
+    def last_stage_with_data(self) -> AnalysisStage:
+        """Return last stage that has data, regardless of previous stages (here EVAL is treated as later than DFF)"""
+        for stage in range(AnalysisStage.FINAL, AnalysisStage.START, -1):
+            if self.stage_has_data(AnalysisStage(stage)):
+                return AnalysisStage(stage)
+        return AnalysisStage.START
 
     def read_metadata(self, file_ind=0, verbose=True):
         """Create or replace metadata field with SBX metadata read from the nth file"""
@@ -402,7 +437,7 @@ class SessionAnalysis:
         Remove info relating to given and later analysis stages,
         so it must be reloaded or recomputed with current parameters
         """
-        if stage > self.last_valid_stage:
+        if stage > self.last_stage_with_data:
             return
 
         logging.info(f'Invalidating results from {stage.name} onwards')
@@ -426,6 +461,7 @@ class SessionAnalysis:
         if stage <= AnalysisStage.DFF and self.cnmf_fit is not None:
             self.cnmf_fit.estimates.F_dff = None
             self.cnmf_fit.estimates.F_dff_denoised = None
+            self._cnmf_changed_flag = True
 
         # don't actually have to invalidate eval results if just invalidating DFF
         if (stage < AnalysisStage.DFF or stage == AnalysisStage.EVAL) and self.cnmf_fit is not None:
@@ -452,7 +488,7 @@ class SessionAnalysis:
             case AnalysisStage.DFF:
                 self.make_df_over_f(recalc=(load is False), save=save)
             case AnalysisStage.EVAL:
-                self.do_cnmf_evaluation(recalc=(load is False))
+                self.do_cnmf_evaluation(recalc=(load is False), save=save)
             case AnalysisStage.FINAL:
                 pass
 
@@ -650,9 +686,9 @@ class SessionAnalysis:
             """Convert a single plane. If downsample_factor is not None, also downsample."""
             plane_prefix = f'Plane {plane}: ' if plane is not None else ''  # for logging
 
-            if load is not False and os.path.isfile(filename):
-                # check whether saved params match
-                if self.result_file_matches_params(filename, AnalysisStage.CONVERT):
+            if load is not False:
+                # check whether file exists and saved params match
+                if os.path.isfile(filename) and self.result_file_matches_params(filename, AnalysisStage.CONVERT):
                     if load is None:
                         logging.info(plane_prefix + 'using existing .tif file for this mouse/session.')
                     return
@@ -704,7 +740,6 @@ class SessionAnalysis:
     def do_mcorr_only(self, load: Optional[bool] = None, save=True):
         """
         Do motion correction. 
-        If results are already available, skip unless force is true.
 
         load: Whether to try loading previously-computed results.
             None: load previous results if params match, otherwise compute anew
@@ -1425,7 +1460,7 @@ class SessionAnalysis:
             
             # no matching run found
             if load is True:
-                raise RuntimeError('No CNMF run found matching current parameters')
+                raise NoMatchingResultError('No CNMF run found matching current parameters')
             else:
                 logging.info('No previous matching CNMF run found - starting process')
 
@@ -1507,16 +1542,19 @@ class SessionAnalysis:
         # once this method is done.
         target_params = self.params
 
-        # we have to force_reload because we want to load params even if the current uuid matches
-        # use enforce_matches_to_cnmf to fail if our target_params don't match at least to the CNMF stage
-        self.select_cnmf_run(quiet=True, force_reload=True, enforce_matches_to_cnmf=True, save=False)
+        try:
+            # we have to force_reload because we want to load params even if the current uuid matches
+            # use enforce_matches_to_cnmf to fail if our target_params don't match at least to the CNMF stage
+            self.select_cnmf_run(quiet=True, force_reload=True, enforce_matches_to_cnmf=True, save=False)
 
-        assert self.cnmf_fit is not None, 'cnmf_fit must be assigned if select_gridsearch_run succeeds'
-        diff_params = self.params.get_differing_params(target_params, metadata=self.metadata)
-        self.params = target_params # reset from temporary variable
+            assert self.cnmf_fit is not None, 'cnmf_fit must be assigned if select_gridsearch_run succeeds'
+            diff_params = self.params.get_differing_params(target_params, metadata=self.metadata)
+        finally:
+            self.params = target_params # reset from temporary variable
 
         # fix remaining differences
         do_crossplane_merge = load is False
+        redo_dff = load is False
         redo_eval = load is False
 
         for diff_param in diff_params:
@@ -1527,6 +1565,8 @@ class SessionAnalysis:
                 'cnmf_post.crossplane_merge_thr', 'cnmf_post.post_merge_within_planes',
                 'cnmf_post.post_merge_dilation', 'cnmf_post.post_merge_sigma_s'):
                 do_crossplane_merge = True
+            elif diff_param.split('.')[0] in cmp.DffParamStruct.model_fields:
+                redo_dff = True
             elif diff_param.split('.')[0] in cmp.EvalParamStruct.model_fields:
                 redo_eval = True
             else:
@@ -1564,6 +1604,7 @@ class SessionAnalysis:
                 if n_merged > 0:
                     logging.info('Redoing evaluation after merging')
                     redo_eval = True
+                    # don't have to redo dff if not already planning to; handled for new comps in crossplane merge function
             except Exception as e:
                 self.invalidate_from_stage(AnalysisStage.CNMF_POST)
                 raise RuntimeError('Post-processing failed') from e
@@ -1571,7 +1612,7 @@ class SessionAnalysis:
             n_merged = 0
 
         try:
-            self.make_df_over_f(recalc=load is False, save=False)
+            self.make_df_over_f(recalc=redo_dff, save=False)
         except Exception as e:
             self.invalidate_from_stage(AnalysisStage.DFF)
             raise RuntimeError('dF/F computation failed') from e
@@ -1630,7 +1671,7 @@ class SessionAnalysis:
                 planes_per_comp[nonempty_comps, planes] = True
 
             # only keep groups that span more than one plane
-            keep_set = np.sum(planes_per_comp, axis=1) > 1
+            keep_set = [np.sum(np.any(planes_per_comp[comps, :], 0)) > 1 for comps in rois_to_merge]
             rois_to_merge = [group for group, keep_this in zip(rois_to_merge, keep_set) if keep_this]
             tot_corrs = tot_corrs[keep_set]
 
@@ -1721,8 +1762,6 @@ class SessionAnalysis:
     def do_cnmf_evaluation(self, recalc=False, save=True):
         """
         Recalculates idx_components based on automatic criteria.
-        new_quality_params: Unused, throws an error if not None, use self.update_params({'quality': <new params>}) instead
-        snr_type: which type of SNR to use; if left as None, uses self.snr_type. Otherwise updates self.snr_type.
         recalc: If true, recomputes all metrics; otherwise reuses them if they already exist.
         """
         if self.mmap_file_transposed is None:
@@ -1761,7 +1800,7 @@ class SessionAnalysis:
         snr_type = self.params.eval_extra.snr_type
 
         logging.info('Doing CNMF component evaluation')
-        evaluate_cnmf(self.cnmf_fit, self.mmap_file_transposed, snr_type=snr_type,
+        evaluate_cnmf(self.cnmf_fit, self.mmap_file_transposed, snr_type=snr_type, borders=self.get_borders(),
                       new_quality_params=new_quality_params.copy(), recalc=recalc, dview=cluster.dview)
 
         # re-save cnmf object with evaluation data added
@@ -1777,12 +1816,13 @@ class SessionAnalysis:
 
         # fix input_movie_path for new directory structure - make relative to parent raw data path
         any_changed = False
-        for _, row in df.iterrows():
+        for idx, row in df.iterrows():
             abs_path_from_data_dir = Path(self.data_dir) / str(row['input_movie_path'])
             if abs_path_from_data_dir.exists():
                 new_rel_path = df.paths.split(abs_path_from_data_dir)[1]
-                row['input_movie_path'] = str(PurePosixPath(new_rel_path))
+                df.at[idx, 'input_movie_path'] = str(PurePosixPath(new_rel_path))
                 any_changed = True
+
         if any_changed:
             df.caiman.save_to_disk()            
         return df
@@ -2482,8 +2522,8 @@ class SessionAnalysis:
         log_file_esc = hostinfo.lex.quote(log_file_norm)
         slurm_opts = '--wait --cpus-per-task=1 --output=' + log_file_esc # don't need multiple CPUs to just launch CNMF runs
 
-        task = await remoteops.start_script_on_host('cnmf_gridsearch', args, host=host_spec,
-                                                    slurm_opts=slurm_opts, check=True)
+        task = await remoteops.start_script_on_host(
+            'cnmf_gridsearch', args, host_spec=host_spec, slurm_opts=slurm_opts, check=True)
         async def finish_and_check_gridsearch() -> None:
             finished_proc = await task
             if finished_proc.returncode != 0:
@@ -2753,7 +2793,6 @@ def get_session_analysis_file_pattern(mouse_id: Union[str, int], sess_id: Union[
     return f'{mouse_id}_{sess_name}_%dt.pkl'
 
 
-@lru_cache  # must clear cache when new CNMF results are saved!
 def load(filename: str, quiet=True, lazy=True, **field_overrides) -> SessionAnalysis:
     with open(filename, 'rb') as info_file:
         if not quiet:
@@ -2827,11 +2866,11 @@ def load_selected_metadata(mouse_id: Union[int, str], sess_id: int, tag: Optiona
 
 
 def evaluate_cnmf(cnmf_fit: 'cnmf_ext.CNMFExt', mc_res_path_or_images: Union[str, np.ndarray], snr_type: Literal['normal', 'gamma'] = 'gamma',
-                  new_quality_params: Optional[dict] = None, recalc=False, n_planes=1, dview=None):
+                  new_quality_params: Optional[dict] = None, recalc=False, borders: Sequence[BorderSpec] | None = None, dview=None):
     """
-    Do CNMF evaluation. If the image is 2D and n_planes > 1 (meaning planes are concatenated along X), takes the additional step of
-    rejecting all ROIs with center of mass between planes (i.e., within border_pix pixels of the edge of any plane).
-    Otherwise, it is easier to handle by setting the border_pix patch parameter, so this step is skipped.
+    Do CNMF evaluation.
+    If the image is 2D (planes concatenated along X) and borders is given as a list of BorderSpec (1 per plane),
+        takes the additional step of rejecting all ROIs with center of mass outside of the plane's border on any plane.
     """
     if isinstance(mc_res_path_or_images, str):
         Yr, dims, num_frames = cm.load_memmap(mc_res_path_or_images)
@@ -2856,16 +2895,19 @@ def evaluate_cnmf(cnmf_fit: 'cnmf_ext.CNMFExt', mc_res_path_or_images: Union[str
     assert est.idx_components_bad is not None, 'idx_components_bad must be populated after running evaluate_components'
 
     # Border rejection
-    border_pix = cnmf_fit.params.patch['border_pix']
-    if n_planes > 1 and border_pix > 0 and len(est.dims) == 2:
-        # Get COM for each ROI
-        coms = cmcustom.my_com(est.A, *est.dims)
+    if borders is not None:
+        n_planes = len(borders)
         y_size = est.dims[0]
         x_size = est.dims[1] // n_planes
-        reject_y = np.abs(coms[:, 0] + 0.5 - y_size / 2) > (y_size / 2 - border_pix)
-        reject_x = np.abs(coms[:, 1] % x_size + 0.5 - x_size / 2) > (x_size / 2 - border_pix)
-        reject = np.flatnonzero(reject_y | reject_x)
-        est.idx_components_bad = (idx_bad := np.union1d(est.idx_components_bad, reject))
+        border_exclude = np.zeros(est.A.shape[1], dtype=bool)
+
+        for k_plane, border in enumerate(borders):
+            plane_footprints = est.A[k_plane * y_size * x_size : (k_plane+1) * y_size * x_size, :]
+            plane_coms = cmcustom.my_com(plane_footprints, y_size, x_size)
+            valid = ~np.any(np.isnan(plane_coms), axis=1)
+            border_exclude[valid] |= border.excludes_points(shape=(y_size, x_size), points=plane_coms[valid])
+
+        est.idx_components_bad = (idx_bad := np.union1d(est.idx_components_bad, np.flatnonzero(border_exclude)))
         est.idx_components = np.setdiff1d(range(est.A.shape[-1]), idx_bad)
 
 
