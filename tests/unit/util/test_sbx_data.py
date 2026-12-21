@@ -7,6 +7,8 @@ import pytest
 
 from cmcode.util import sbx_data
 
+from tests.helpers import get_raw_dir, touch_trials
+
 
 class FakeSbx:
     """In-memory stand-in for caiman.utils.sbx_utils, keyed by filename. Data arrays are (frames, Y, X)."""
@@ -148,14 +150,7 @@ class TestSessIdsAndTrialNumbers:
 
 @pytest.fixture
 def raw_dir(root_data_dir):
-    d = root_data_dir / 'raw' / 'learning_ppc' / '123'
-    d.mkdir(parents=True)
-    return d
-
-
-def touch_trials(raw_dir, sess: int, trials, mouse='123'):
-    for tr in trials:
-        (raw_dir / f'{mouse}_{sess:03d}_{tr:03d}.sbx').touch()
+    return get_raw_dir(root_data_dir)
 
 
 def sess_trial_pairs(sess_ids, numbers) -> list[tuple[int, int]]:

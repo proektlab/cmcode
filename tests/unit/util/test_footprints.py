@@ -14,20 +14,8 @@ from scipy.ndimage import gaussian_filter
 from cmcode import caiman_params as cmp
 from cmcode.util import footprints as fpu
 from cmcode.util.image import BorderSpec
-from cmcode.util.types import MaybeSparse, ST
 from tests.conftest import FootprintBuilder
-
-
-def col_image(A: MaybeSparse[ST], c: int, dims: tuple[int, int], plane: int = 0) -> onp.Array2D[ST]:
-    """Get component c of A (optionally on a given plane) back as a 2D image"""
-    pix_per_plane = dims[0] * dims[1]
-    col = A[:, c] if isinstance(A, np.ndarray) else A[:, [c]].toarray().ravel()
-    return col[plane * pix_per_plane:(plane + 1) * pix_per_plane].reshape(dims, order='F')
-
-
-def flat(img: np.ndarray) -> onp.Array1D:
-    """Ensure we always use F order to flatten"""
-    return np.asarray(img).ravel(order='F')
+from tests.helpers import col_image, flat
 
 
 @pytest.fixture

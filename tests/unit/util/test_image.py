@@ -8,20 +8,7 @@ from cmcode.util import image
 from cmcode.util.image import BorderSpec
 from cmcode.util.scaled import make_pixel_df, make_um_df, ScaledDataFrame
 
-
-def identity_maps(shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
-    """(x_remap, y_remap) for cv2.remap that leave an image unchanged"""
-    y, x = np.indices(shape, dtype=np.float32)
-    return x, y
-
-
-def translation_maps(shape: tuple[int, int], dx: float, dy: float = 0.) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Maps with output(y, x) = input(y + dy, x + dx), i.e. image content moves by (-dx, -dy).
-    A feature at (y, x) in the input therefore appears at (y - dy, x - dx) in the output.
-    """
-    x, y = identity_maps(shape)
-    return x + np.float32(dx), y + np.float32(dy)
+from tests.helpers import identity_maps, translation_maps
 
 
 # ------ colors ------ #
@@ -156,13 +143,13 @@ class TestComposeMappings:
         assert image.compose_mappings((None, None), (None, None)) == (None, None)
 
     def test_single_and_none_skipped(self):
-        maps = translation_maps((4, 5), 1)
+        maps = translation_maps((4, 5), dx=1)
         res = image.compose_mappings((None, None), maps, (None, None))
         assert res[0] is maps[0] and res[1] is maps[1]
 
     def test_translations_add(self):
         shape = (10, 20)
-        res_x, res_y = image.compose_mappings(translation_maps(shape, 1), translation_maps(shape, 2, dy=1))
+        res_x, res_y = image.compose_mappings(translation_maps(shape, dx=1), translation_maps(shape, dx=2, dy=1))
         x, y = identity_maps(shape)
         # check away from the edges, where cubic interpolation of the map reads outside the image
         np.testing.assert_allclose(res_x[2:-4, 2:-5], (x + 3)[2:-4, 2:-5], atol=1e-4)
