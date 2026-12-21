@@ -149,7 +149,7 @@ class ConversionParams(StageParams):
     """Settings for convert_to_tif"""
     crop: BorderDict = Field(default_factory=lambda: Border(left=0, right=0, top=0, bottom=0))  # borders to crop out of image
     downsample_factor: Optional[int] = None
-    keep_3d: bool = False
+    keep_3d: bool = Field(default=False, deprecated=True, repr=False)
 
     # arguments to sbx_chain_to_tif
     channel: int = 0
@@ -904,7 +904,7 @@ class SessionAnalysisParams(UpToEvalParamStruct):
 
     @classmethod
     def defaults(
-        cls, metadata: dict, ndim: int, tif_file: Optional[str] = None, downsample_factor: Optional[int] = None,
+        cls, metadata: dict, tif_file: Optional[str] = None, downsample_factor: Optional[int] = None,
         snr_type: Optional[Literal['normal', 'gamma']] = None) -> 'SessionAnalysisParams':
         """
         Constructor that makes CNMFParams based on other params (ensuring it is consistent)
@@ -920,7 +920,7 @@ class SessionAnalysisParams(UpToEvalParamStruct):
             mcorr_extra=McorrParamsExtra(use_suite2p=True),
             transposition=TranspositionParams(highpass_cutoff=0.01, highpass_padtype='even', highpass_padlen=2000),
             cnmf=make_cnmf_params(
-                metadata, ndim=ndim, tif_file=tif_file, snr_type=snr_type, downsample_factor=downsample_factor),
+                metadata, tif_file=tif_file, snr_type=snr_type, downsample_factor=downsample_factor),
             cnmf_extra=CNMFParamsExtra(seed_params=SeedParams.default(metadata)),
             cnmf_post=CNMFPostprocessParams(
                 crossplane_merge_thr=0.6, post_merge_within_planes=True, post_merge_dilation=1, post_merge_sigma_s=1.),
@@ -1111,7 +1111,7 @@ quality_params = {
 }
 
 
-def make_cnmf_params(metadata: dict, ndim: int, tif_file: Optional[str] = None,
+def make_cnmf_params(metadata: dict, tif_file: Optional[str] = None,
                      snr_type: Literal['normal', 'gamma'] = 'gamma', downsample_factor: Optional[int] = None) -> params.CNMFParams:
     dxy, scale = get_dxy_and_scale(metadata)    
     
@@ -1131,13 +1131,13 @@ def make_cnmf_params(metadata: dict, ndim: int, tif_file: Optional[str] = None,
         # motion correction parameters
         'motion': {
             # start a new patch for pw-rigid motion correction every x pixels
-            'strides': (48, 48, metadata['num_planes'])[:ndim],
-            'overlaps': (24, 24, 0)[:ndim],     # overlap between patches (width of patch = strides+overlaps)
-            'max_shifts': (round(15 * scale), round(15 * scale), 0)[:ndim],   # maximum allowed rigid shifts (in pixels)
+            'strides': (48, 48),
+            'overlaps': (24, 24),     # overlap between patches (width of patch = strides+overlaps)
+            'max_shifts': (round(15 * scale), round(15 * scale)),   # maximum allowed rigid shifts (in pixels)
             'max_deviation_rigid': round(10 * scale),  # maximum shifts deviation allowed for patch with respect to rigid shifts
             'pw_rigid': True,                   # flag for performing non-rigid motion correction
-            'is3D': ndim == 3,
-            'indices': (slice(None),) * ndim,
+            'is3D': False,
+            'indices': (slice(None), slice(None)),
             'border_nan': 'copy',
             'shifts_interpolate': True,
             'nonneg_movie': False  # should already be nonnegative coming from scanbox - avoid offsetting output

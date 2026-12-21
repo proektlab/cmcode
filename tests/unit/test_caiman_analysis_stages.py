@@ -411,13 +411,6 @@ class TestConvertToTif:
         assert [os.path.basename(f) for f in sess.plane_tifs] == ['123_004_plane0.tif', '123_004_plane1.tif']
         assert [(c['fileout'], c['plane']) for c in fake_scanbox.convert_calls] == list(zip(sess.plane_tifs, [0, 1]))
 
-    def test_keep_3d(self, make_sess, fake_scanbox: FakeScanbox):
-        fake_scanbox.metadata = fake_metadata(num_planes=2)
-        sess = make_sess(param_overrides={'conversion': {'keep_3d': True}})
-        sess.convert_to_tif(save=False)
-        assert [os.path.basename(f) for f in sess.plane_tifs] == ['123_004.tif']
-        assert fake_scanbox.convert_calls[0]['plane'] is None
-
     def test_downsampling_and_crop_subindices(self, make_sess, fake_scanbox: FakeScanbox):
         sess = make_sess(downsample_factor=3)
         sess.convert_to_tif(crop={'left': 2, 'right': 0, 'top': 1, 'bottom': 1}, save=False)

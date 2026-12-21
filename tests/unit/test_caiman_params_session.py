@@ -29,7 +29,7 @@ CAIMAN_GROUPS = list(CNMFParams.get_group_types())  # groups of CNMFParams, whic
 
 def default_params() -> cmp.SessionAnalysisParams:
     """Current default params (seeded CNMF, Suite2p registration). Shared by the module, so don't modify it."""
-    return cmp.SessionAnalysisParams.defaults(METADATA, ndim=2)
+    return cmp.SessionAnalysisParams.defaults(METADATA)
 
 
 # A change to each group of params that isn't part of CNMFParams, and the first stage whose results depend on it
@@ -56,35 +56,29 @@ CAIMAN_GROUP_CHANGES = [
 
 class TestMakeCnmfParams:
     def test_data_params(self):
-        cnmf = cmp.make_cnmf_params({**METADATA, 'frame_rate': 30., 'um_per_pixel_x': 0.5, 'um_per_pixel_y': 0.6},
-                                    ndim=2, downsample_factor=2)
+        cnmf = cmp.make_cnmf_params(
+            {**METADATA, 'frame_rate': 30., 'um_per_pixel_x': 0.5, 'um_per_pixel_y': 0.6},
+            downsample_factor=2)
         assert cnmf.data.fr == 15.
         assert cnmf.data.dxy == (0.5, 0.6)
         assert cnmf.data.fnames is None
 
     def test_tif_file(self):
-        assert cmp.make_cnmf_params(METADATA, ndim=2, tif_file='plane0.tif').data.fnames == ['plane0.tif']
+        assert cmp.make_cnmf_params(METADATA, tif_file='plane0.tif').data.fnames == ['plane0.tif']
 
     def test_2d_motion(self):
-        motion = cmp.make_cnmf_params({**METADATA, 'num_planes': 3}, ndim=2).motion
+        motion = cmp.make_cnmf_params({**METADATA, 'num_planes': 3}).motion
         assert (motion.strides, motion.overlaps, motion.max_shifts) == ((48, 48), (24, 24), (15, 15))
         assert motion.indices == (slice(None), slice(None))
         assert not motion.is3D
         assert motion.pw_rigid
 
-    def test_3d_motion(self):
-        """No overlap or shifts in z; the patch spans all planes"""
-        motion = cmp.make_cnmf_params({**METADATA, 'num_planes': 3}, ndim=3).motion
-        assert (motion.strides, motion.overlaps, motion.max_shifts) == ((48, 48, 3), (24, 24, 0), (15, 15, 0))
-        assert motion.indices == (slice(None),) * 3
-        assert motion.is3D
-
     def test_neuron_size(self):
-        cnmf = cmp.make_cnmf_params(METADATA, ndim=2)
+        cnmf = cmp.make_cnmf_params(METADATA)
         assert (cnmf.init.gSig, cnmf.init.gSiz) == ([9, 9], [19, 19])
 
     def test_sizes_scale_with_zoom(self):
-        cnmf = cmp.make_cnmf_params({**METADATA, **ZOOM_1_6}, ndim=2)
+        cnmf = cmp.make_cnmf_params({**METADATA, **ZOOM_1_6})
         assert cnmf.motion.max_shifts == (24, 24)
         assert cnmf.motion.max_deviation_rigid == 16
         assert cnmf.init.gSig == [15, 15]  # 9 * 1.6 = 14.4, rounded to odd
@@ -92,13 +86,13 @@ class TestMakeCnmfParams:
 
     @pytest.mark.parametrize('snr_type', ['normal', 'gamma'])
     def test_quality_params_for_snr_type(self, snr_type):
-        quality = cmp.make_cnmf_params(METADATA, ndim=2, snr_type=snr_type).quality
+        quality = cmp.make_cnmf_params(METADATA, snr_type=snr_type).quality
         expected = cmp.quality_params[snr_type]
         assert (quality.min_SNR, quality.SNR_lowest, quality.rval_thr) == (
             expected['min_SNR'], expected['SNR_lowest'], expected['rval_thr'])
 
     def test_default_snr_type_is_gamma(self):
-        assert cmp.make_cnmf_params(METADATA, ndim=2).quality.min_SNR == cmp.quality_params['gamma']['min_SNR']
+        assert cmp.make_cnmf_params(METADATA).quality.min_SNR == cmp.quality_params['gamma']['min_SNR']
 
 
 class TestDefaults:
@@ -107,7 +101,7 @@ class TestDefaults:
         assert default_params.quality.min_SNR == cmp.quality_params['gamma']['min_SNR']
 
     def test_normal_snr(self):
-        params = cmp.SessionAnalysisParams.defaults(METADATA, ndim=2, snr_type='normal')
+        params = cmp.SessionAnalysisParams.defaults(METADATA, snr_type='normal')
         assert params.eval_extra.snr_type == 'normal'
         assert params.quality.min_SNR == cmp.quality_params['normal']['min_SNR']
 
@@ -117,7 +111,7 @@ class TestDefaults:
         assert default_params.conversion.dtype == 'int16'
 
     def test_downsample_factor(self):
-        params = cmp.SessionAnalysisParams.defaults(METADATA, ndim=2, downsample_factor=2)
+        params = cmp.SessionAnalysisParams.defaults(METADATA, downsample_factor=2)
         assert params.conversion.downsample_factor == 2
         assert params.data.fr == METADATA['frame_rate'] / 2
 

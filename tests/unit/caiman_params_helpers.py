@@ -19,7 +19,7 @@ METADATA: dict[str, Any] = {'frame_rate': 15.5, 'num_planes': 1, 'scanning_mode'
 @pytest.fixture(scope='module')
 def default_params() -> cmp.SessionAnalysisParams:
     """Current default params (seeded CNMF, Suite2p registration). Shared by the module, so don't modify it."""
-    return cmp.SessionAnalysisParams.defaults(METADATA, ndim=2)
+    return cmp.SessionAnalysisParams.defaults(METADATA)
 
 
 def change(params: cmp.SessionAnalysisParams, changes: dict[str, dict[str, Any]], metadata: dict[str, Any] = METADATA

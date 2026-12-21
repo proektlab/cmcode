@@ -213,7 +213,7 @@ class SessionAnalysis:
             self.read_metadata()
 
             self.params = SessionAnalysisParams.defaults(
-                metadata=self.metadata, ndim=2, downsample_factor=downsample_factor, snr_type=snr_type)
+                metadata=self.metadata, downsample_factor=downsample_factor, snr_type=snr_type)
 
             # now apply overrides on top of defaults (can ignore invalidation info since we're at the START stage already)
             if mouse_params:
@@ -635,15 +635,11 @@ class SessionAnalysis:
         return widget.show()
 
 
-    def get_tif_file_path(self, plane: Optional[int]) -> str:
-        """Get path where TIF file should be saved for the given plane (or for 3D movie if None)"""
+    def get_tif_file_path(self, plane: int) -> str:
+        """Get path where TIF file should be saved for the given plane"""
         conversion_dir = os.path.join(self.data_dir, 'conversion')
         tagstr = '_' + self.tag if self.tag is not None else ''
-        
-        if plane is None:
-            return os.path.join(conversion_dir, f'{self.mouse_id}_{self.sess_id:03d}{tagstr}.tif')
-        else:
-            return os.path.join(conversion_dir, f'{self.mouse_id}_{self.sess_id:03d}{tagstr}_plane{plane}.tif')
+        return os.path.join(conversion_dir, f'{self.mouse_id}_{self.sess_id:03d}{tagstr}_plane{plane}.tif')
 
 
     def convert_to_tif(self, load: Optional[bool] = None, save=True, **convert_kwargs):
@@ -714,20 +710,14 @@ class SessionAnalysis:
                 self.sbx_files, fileout=filename, subindices=subindices, plane=plane, dview=cluster.dview, **param_dict)
             self.write_params_for_result_file(filename, AnalysisStage.CONVERT)
       
-        if self.params.conversion.keep_3d:
-            tif_filename = self.get_tif_file_path(plane=None)
-            os.makedirs(os.path.split(tif_filename)[0], exist_ok=True)
-            convert_one(tif_filename, plane=None)
-            tif_filenames = [tif_filename]
+        tif_filenames = [self.get_tif_file_path(plane=plane) for plane in range(self.metadata['num_planes'])]
+        os.makedirs(os.path.split(tif_filenames[0])[0], exist_ok=True)
+        
+        if (len(tif_filenames) == 1):
+            convert_one(tif_filenames[0], plane=None)
         else:
-            tif_filenames = [self.get_tif_file_path(plane=plane) for plane in range(self.metadata['num_planes'])]
-            os.makedirs(os.path.split(tif_filenames[0])[0], exist_ok=True)
-            
-            if (len(tif_filenames) == 1):
-                convert_one(tif_filenames[0], plane=None)
-            else:
-                for i, filename in enumerate(tif_filenames):
-                    convert_one(filename, plane=i)
+            for i, filename in enumerate(tif_filenames):
+                convert_one(filename, plane=i)
         
         self.plane_tifs = tif_filenames
         if save:

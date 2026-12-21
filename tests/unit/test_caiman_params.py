@@ -231,7 +231,7 @@ class TestConversionDifferingParams:
         assert diffs(conv, conv.replace(**kwargs), UNIDIRECTIONAL) == list(kwargs)
 
     @pytest.mark.parametrize('kwargs', [
-        {'channel': 1}, {'downsample_factor': 2}, {'keep_3d': True}, {'dtype': 'int16'},
+        {'channel': 1}, {'downsample_factor': 2}, {'dtype': 'int16'},
         {'crop': {'left': 1, 'right': 0, 'top': 0, 'bottom': 0}}])
     def test_output_settings_compared(self, kwargs):
         assert diffs(cmp.ConversionParams(), cmp.ConversionParams(**kwargs)) == list(kwargs)

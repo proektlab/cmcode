@@ -33,7 +33,7 @@ MOVED_FIELDS: dict[str, Any] = {'crossplane_merge_thr': 0.3, 'post_merge_within_
 
 def default_params() -> cmp.SessionAnalysisParams:
     """Current default params (seeded CNMF, Suite2p registration). Shared by the module, so don't modify it."""
-    return cmp.SessionAnalysisParams.defaults(METADATA, ndim=2)
+    return cmp.SessionAnalysisParams.defaults(METADATA)
 
 
 def field_names(struct_type: type[cmp.ParamStruct]) -> set[str]:

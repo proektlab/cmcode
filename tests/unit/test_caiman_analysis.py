@@ -319,11 +319,10 @@ class TestDerivedProperties:
 
 
 class TestGetTifFilePath:
-    def test_plane_and_3d_names(self, make_sess):
+    def test_plane_name(self, make_sess):
         sess = make_sess()
         conv_dir = os.path.join(sess.data_dir, 'conversion')
         assert sess.get_tif_file_path(plane=1) == os.path.join(conv_dir, '123_004_plane1.tif')
-        assert sess.get_tif_file_path(plane=None) == os.path.join(conv_dir, '123_004.tif')
 
     def test_tag_included(self, make_sess):
         sess = make_sess(tag='ds2')
