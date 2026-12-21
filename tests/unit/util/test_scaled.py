@@ -72,13 +72,14 @@ class TestScaledSeries:
 
     def test_set_um_per_pixel(self):
         s = pixel_series([1.0], umpp=0.25)
-        s.um_per_pixel = 2.0
+        s = s.to_um_per_pixel(2.0)
         assert isinstance(s.dtype, ScaledOffsetDtype)
         assert s.dtype.um_per_pixel == 2.0
 
     def test_set_um_per_pixel_plain_raises(self):
+        s = ScaledSeries([1.0])
         with pytest.raises(RuntimeError):
-            ScaledSeries([1.0]).um_per_pixel = 2.0
+            s.to_um_per_pixel(2.0)
 
     def test_to_um(self):
         s = pixel_series([2.0, 4.0], umpp=0.5, index=['a', 'b'], name='x')

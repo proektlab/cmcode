@@ -610,13 +610,14 @@ def motion_correct_file_caiman(tif_file: str, motion_params: MotionParams, dview
         # if we have indices, first compute using indices, then apply to the original movie.
         if any(s != slice(None) for s in motion_params.indices):
             mcorr_obj.motion_correct(save_movie=False)
-            actual_file = apply_mcorr_to_file_caiman(tif_file, mcorr_obj)
+            output_path = apply_mcorr_to_file_caiman(tif_file, mcorr_obj)
         else:
             mcorr_obj.motion_correct(save_movie=True)
             actual_file = Path(mcorr_obj.mmap_file[0])
 
-        if output_path != actual_file:
-            logging.warning(f'apply_mcorr_to_file expected to save to {output_path}, but saved to {actual_file} instead')
+            if output_path != actual_file:
+                logging.warning(f'apply_mcorr_to_file expected to save to {output_path}, but saved to {actual_file} instead')
+                output_path = actual_file
 
     # extract shifts (now negate to convert to offsets)
     shifts_rig = -np.array(mcorr_obj.shifts_rig).T  # transpose to dims x frames
@@ -646,7 +647,7 @@ def motion_correct_file_caiman(tif_file: str, motion_params: MotionParams, dview
         border_to_0=border_to_0, border_asym=border_asym
     )
 
-    info_file = actual_file.parent / (actual_file.stem + '.npz')
+    info_file = output_path.parent / (output_path.stem + '.npz')
     result.save(info_file, mcorr_obj=mcorr_obj) # this is complicated, save the original MotionCorrect object just in case
 
     return result

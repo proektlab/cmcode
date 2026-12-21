@@ -224,12 +224,13 @@ class ScaledSeries(pd.Series):
             return None
         return self.dtype.um_per_pixel
 
-    @um_per_pixel.setter
-    def um_per_pixel(self, new: Optional[float]):
+    def to_um_per_pixel(self, um_per_pixel: Optional[float], always_copy=False) -> 'ScaledSeries':
+        """Return a series with a modified um per pixel"""
         if not isinstance(self.dtype, ScaledOffsetDtype):
             raise RuntimeError('Cannot set um_per_pixel on series that is not a ScaledOffset type')
-        self.dtype.um_per_pixel = new
-    
+        new_dtype = ScaledOffsetDtype(unit=self.dtype.unit, um_per_pixel=um_per_pixel, dtype=self.dtype.sub_dtype) 
+        return type(self)(self.to_numpy(), dtype=new_dtype, copy=always_copy)
+
     def to_unit(self, unit: Literal['pixels', 'um'], always_copy=False) -> 'ScaledSeries':
         """Return a series that is converted to the given unit, copying if requested"""
         if not isinstance(self.dtype, ScaledOffsetDtype):
