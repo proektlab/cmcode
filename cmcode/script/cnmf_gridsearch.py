@@ -1,6 +1,5 @@
 import argparse
 import os
-from socket import gethostname
 import subprocess
 
 from cmcode import caiman_analysis as cma, gridsearch_analysis
@@ -15,7 +14,7 @@ else:
 
 # cluster info
 partition = None
-cpus_available, max_cpus_per_job = get_cpu_limits(get_network_hosts(), gethostname(), partition=partition)
+cpus_available, max_cpus_per_job = get_cpu_limits(get_network_hosts(), hostname=None, partition=partition)
 
 
 if __name__ == '__main__':

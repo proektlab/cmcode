@@ -193,17 +193,15 @@ class NetworkInfo:
     def add_localhost(self, name: Optional[str] = None):
         """
         Add a 'localhost' entry, which is either an alias to an existing entry (if self_name matches)
-        or a new entry. If adding a new entry, also adds an alias with the local hostname, or alias if provided.
+        or a to a new entry If name is given, this alias is used for the new entry instead of the hostname.
         """
         # try adding alias
-        found_host = self.find_localhost(name=name)
-        if found_host is not None:
-            self.add_host_alias(base_host=found_host, name='localhost')
-        else:
+        localhost = self.find_localhost(name=name)
+        if localhost is None:
             # add new host
             localhost = get_localhost_info()
-            self.hosts[localhost.name] = localhost
-            self.add_host_alias(base_host=localhost, name='localhost')
+            self.hosts[name or localhost.name] = localhost
+        self.add_host_alias(base_host=localhost, name='localhost')
 
     def get_localhost(self) -> HostInfo:
         """Get localhost info, adding an auto-generated entry if necessary"""
@@ -252,9 +250,13 @@ class NetworkInfo:
         return 'NetworkInfo(' + ', '.join([repr(host) for host in self.hosts.values()]) + ')'
     
 
-def get_cpu_limits(network: NetworkInfo, hostname: str, partition: Optional[str] = None) -> tuple[int, int]:
+def get_cpu_limits(network: NetworkInfo, hostname: Optional[str] = None, partition: Optional[str] = None) -> tuple[int, int]:
     """For given host and SLURM partition if given, return the total CPUs and max usable per job"""
-    host_info = network.get_host(hostname)
+    if hostname is None:
+        host_info = network.get_localhost()
+    else:
+        host_info = network.get_host(hostname)
+
     if host_info is None:
         raise RuntimeError(f'Hostname ({hostname}) not found - cannot start SLURM jobs')
 

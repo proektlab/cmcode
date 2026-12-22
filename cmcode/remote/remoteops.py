@@ -67,14 +67,14 @@ async def launch_command_on_host(command: str, host_spec: Union[str, WorkerConte
     # apply conda or pixi environment
     if host.env_is_pixi:
         env_clause = f'-e {host.env_name}' if host.env_name is not None else ''
-        manifest_clause = f'-m {host.env_dir}/pixi.toml' if host.env_dir is not None else ''
+        manifest_clause = '-m ' + host.lex.quote(host.env_dir + '/pixi.toml') if host.env_dir is not None else ''
         command = f'pixi run {manifest_clause} {env_clause} {command}'
     elif host.env_name is not None:
         if host.env_dir is not None:
             raise RuntimeError('Cannot specify both env_name and env_dir for conda environment')
         command = f'conda run -n {host.env_name} --live-stream {command}'
     elif host.env_dir is not None:
-        command = f'conda run -p {host.env_dir} --live-stream {command}'
+        command = f'conda run -p {host.lex.quote(host.env_dir)} --live-stream {command}'
 
     if not host.is_pc:
         if nohup and wait_for_str is not None:
@@ -131,7 +131,7 @@ async def monitor_process(proc: asyncssh.SSHClientProcess, conn: Optional[asyncs
                     async for line in proc.stdout:
                         if f is not None:
                             try:
-                                print(line, end='', file=f, flush=True)
+                                await f.write(line)
                             except OSError as err:
                                 if err.errno == 22:  # Ignore invalid argument error that seems to happen after a while
                                     print('Failed to write to log file (errno 22): ', line, end='', flush=True)
@@ -185,7 +185,7 @@ async def start_command_on_host(command: str, host_spec: Union[str, WorkerContex
 
 async def start_script_on_host(script_name: str, script_args: Iterable[str] = (), **kwargs) -> asyncio.Task[asyncssh.SSHCompletedProcess]:
     """Launch a script (in the cmcode.script subpackage) on remote (or local) host (must be in host_info.py)"""
-    module_path = f'cmcode.remote.script.{script_name}'
+    module_path = f'cmcode.script.{script_name}'
     command = f'python -m {module_path} {" ".join(script_args)}'
     return await start_command_on_host(command, **kwargs)
 
@@ -214,7 +214,7 @@ async def get_output_from_command(command: str, host_spec: Union[str, WorkerCont
 
     if res.returncode != 0:
         raise RuntimeError(f'Command unsuccessful (code {res.returncode})\n' +
-                           ('Output:\n' + output) if output is not None else '')
+                           ('Output:\n' + output if output is not None else ''))
 
     if output is None:
         raise RuntimeError('Command returned no output (redirected?)')

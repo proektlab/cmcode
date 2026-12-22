@@ -71,7 +71,7 @@ async def check_for_exit(jupyter_task: asyncio.Task[asyncssh.SSHCompletedProcess
         # exited abnormally
         output = remoteops.get_string_output(res)
         raise RuntimeError(f'Jupyter exited early (code {res.returncode})\n' +
-                           ('Output:\n' + output) if output is not None else '')
+                           ('Output:\n' + output if output is not None else ''))
     except asyncio.exceptions.TimeoutError:
         return False
 
@@ -157,10 +157,7 @@ async def launch(host_spec: Union[str, WorkerContext], force_new: bool = False, 
     if slurm_args is None:
         slurm_args = ''
 
-    if isinstance(host_spec, str):
-        network = get_network_hosts()
-        host_spec = network.get(host_spec)
-    host_info = host_spec.host
+    host_spec, host_info = remoteops.resolve_host(host_spec)
 
     if root_path is not None:
         root_purepath = PureWindowsPath(root_path) if host_info.is_pc else PurePosixPath(root_path)
@@ -225,9 +222,9 @@ async def launch(host_spec: Union[str, WorkerContext], force_new: bool = False, 
 
 def handle_args(args: Optional[list[str]] = None) -> dict:
     parser = argparse.ArgumentParser(description='Tool to manage JupyterLab for CaImAn')
-    parser.add_argument('host_spec', default='localhost')
+    parser.add_argument('host_spec', default='localhost', nargs='?')
     parser.add_argument('-f', '--force-new', action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument('--launch-timeout')
+    parser.add_argument('--launch-timeout', type=int)
     parser.add_argument('--idle-timeout')
     parser.add_argument('-s', '--slurm-args')
     parser.add_argument('-l', '--log-level', default='WARNING')

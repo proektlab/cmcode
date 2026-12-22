@@ -1,0 +1,394 @@
+"""Tests for cmcode.remote.host_info: host/partition info, the NetworkInfo registry and CPU limits"""
+from collections.abc import Callable
+import shlex
+import sys
+
+import mslex
+import pytest
+
+from cmcode.remote import host_info
+from cmcode.remote.host_info import HostInfo, NetworkInfo, PartitionInfo, WorkerContext, get_cpu_limits
+from cmcode.util.types import UnknownHostError, UnknownPartitionError
+from tests.unit.remote.remote_helpers import add_slurm_cluster
+
+
+def cluster_host(network: NetworkInfo) -> HostInfo:
+    """SLURM login host 'login' with partitions 'main' (default) and 'gpu', added to the network fixture"""
+    return add_slurm_cluster(network)
+
+
+@pytest.fixture
+def set_hostname(monkeypatch: pytest.MonkeyPatch) -> Callable[[str], None]:
+    """Returns a function that makes host_info see the given name as the local hostname (socket.gethostname)"""
+    def set_name(name: str):
+        monkeypatch.setattr(host_info, 'gethostname', lambda: name)
+    return set_name
+
+
+@pytest.fixture
+def fresh_localhost_info(monkeypatch: pytest.MonkeyPatch, set_hostname):
+    """
+    Clear get_localhost_info's cache before and after the test, and make it see a machine
+    called 'MyBox' with 6 cores, running in the conda env 'caiman'.
+    """
+    host_info.get_localhost_info.cache_clear()
+    set_hostname('MyBox')
+    monkeypatch.setattr(host_info.psutil, 'cpu_count', lambda: 6)
+    monkeypatch.setenv('CONDA_DEFAULT_ENV', 'caiman')
+    yield
+    host_info.get_localhost_info.cache_clear()
+
+
+# ------------------------- PartitionInfo ------------------------- #
+
+class TestPartitionInfo:
+    @pytest.fixture
+    def partition(self, posix_host: HostInfo) -> PartitionInfo:
+        return PartitionInfo(name='main', cores_per_node={'node01': 32, 'node02': 16, 'node03': 24}, host=posix_host)
+
+    def test_n_cores_is_total_over_nodes(self, partition):
+        assert partition.n_cores == 72
+
+    def test_max_cores_per_job_is_smallest_node(self, partition):
+        """A job could land on any node, so it can only count on the smallest one"""
+        assert partition.max_cores_per_job == 16
+
+    def test_nodes(self, partition):
+        assert partition.nodes == ['node01', 'node02', 'node03']
+
+    def test_full_name_combines_host_name_and_partition(self, partition):
+        assert partition.get_full_name() == 'linbox/main'
+        assert partition.get_full_name(separator='_') == 'linbox_main'
+
+
+# ------------------------- HostInfo ------------------------- #
+
+class TestHostInfo:
+    def test_ssh_name_defaults_to_self_name(self, posix_host):
+        assert posix_host.ssh_name == 'linbox.example'
+
+    def test_explicit_ssh_name_kept(self):
+        host = HostInfo(name='happy', self_name='happy', ssh_name='happy.lab', is_pc=False, n_cores=4)
+        assert host.ssh_name == 'happy.lab'
+
+    def test_host_is_itself(self, posix_host):
+        assert posix_host.host is posix_host
+
+    def test_is_local_compares_self_name_with_hostname(self, posix_host, set_hostname):
+        set_hostname('linbox.example')
+        assert posix_host.is_local
+        set_hostname('elsewhere')
+        assert not posix_host.is_local
+
+    def test_local_host_fixture_is_local(self, local_host, windows_host):
+        assert local_host.is_local
+        assert not windows_host.is_local
+
+    def test_lex_depends_on_platform(self, windows_host, posix_host):
+        assert windows_host.lex is mslex
+        assert posix_host.lex is shlex
+
+    def test_iscluster_when_it_has_partitions(self, network, posix_host):
+        assert not posix_host.iscluster
+        network.add_partition('linbox', 'main', {'n1': 4})
+        assert posix_host.iscluster
+
+    def test_full_name_is_self_name(self, posix_host):
+        assert posix_host.get_full_name() == 'linbox.example'
+        assert posix_host.get_full_name(separator='_') == 'linbox.example'
+
+    def test_requires_cores_or_partitions(self):
+        with pytest.raises(ValueError):
+            HostInfo(name='x', self_name='x', is_pc=False, n_cores=None, partitions=None)  # type: ignore
+
+    def test_partitions_not_shared_between_hosts(self, windows_host, posix_host):
+        assert windows_host.partitions is not posix_host.partitions
+
+
+def test_hosts_and_partitions_are_worker_contexts(cluster_host):
+    assert isinstance(cluster_host, WorkerContext)
+    assert isinstance(cluster_host.partitions['main'], WorkerContext)
+    assert not isinstance('login', WorkerContext)
+
+
+# ------------------------- get_localhost_info ------------------------- #
+
+class TestGetLocalhostInfo:
+    def test_describes_this_machine(self, fresh_localhost_info):
+        info = host_info.get_localhost_info()
+        assert info.name == 'mybox'
+        assert info.self_name == 'MyBox'
+        assert info.n_cores == 6
+        assert info.is_pc == (sys.platform == 'win32')
+        assert info.env_name == 'caiman'
+        assert info.autogenerated
+        assert info.is_local
+
+    def test_no_conda_env(self, fresh_localhost_info, monkeypatch):
+        monkeypatch.delenv('CONDA_DEFAULT_ENV')
+        assert host_info.get_localhost_info().env_name is None
+
+    def test_cached(self, fresh_localhost_info):
+        assert host_info.get_localhost_info() is host_info.get_localhost_info()
+
+    def test_unknown_core_count_raises(self, fresh_localhost_info, monkeypatch):
+        monkeypatch.setattr(host_info.psutil, 'cpu_count', lambda: None)
+        with pytest.raises(RuntimeError, match='number of cores'):
+            host_info.get_localhost_info()
+
+
+# ------------------------- NetworkInfo: building ------------------------- #
+
+class TestBuildNetwork:
+    def test_init_keys_hosts_by_name(self, windows_host, posix_host):
+        net = NetworkInfo(windows_host, posix_host)
+        assert net.hosts == {'winbox': windows_host, 'linbox': posix_host}
+
+    def test_add_host(self):
+        net = NetworkInfo()
+        net.add_host(name='happy', self_name='happy', ssh_name='happy.lab', is_pc=False, n_cores=32, env_name='caiman')
+        host = net.hosts['happy']
+        assert (host.ssh_name, host.n_cores, host.env_name) == ('happy.lab', 32, 'caiman')
+
+    def test_add_host_keeps_existing_entry(self, posix_host):
+        net = NetworkInfo(posix_host)
+        net.add_host(name='linbox', self_name='other', is_pc=True, n_cores=1)
+        assert net.hosts['linbox'] is posix_host
+
+    def test_add_host_overwrite(self, posix_host):
+        net = NetworkInfo(posix_host)
+        net.add_host(overwrite=True, name='linbox', self_name='other', is_pc=True, n_cores=1)
+        assert net.hosts['linbox'].self_name == 'other'
+
+    def test_add_partition(self, cluster_host):
+        main = cluster_host.partitions['main']
+        assert main.name == 'main'
+        assert main.cores_per_node == {'node01': 32, 'node02': 16}
+        assert main.host is cluster_host
+        assert cluster_host.default_partition == 'main'
+
+    def test_add_partition_without_default(self, network, posix_host):
+        network.add_partition('linbox', 'gpu', {'g1': 8})
+        assert posix_host.default_partition is None
+
+    def test_add_partition_to_unknown_host(self, network):
+        with pytest.raises(UnknownHostError):
+            network.add_partition('nobody', 'main', {'n1': 4})
+
+
+class TestHostAlias:
+    def test_alias_is_copy_with_overrides(self, network, posix_host):
+        network.add_host_alias('linbox', 'linbox2', ssh_name='linbox2.example')
+        alias = network.hosts['linbox2']
+        assert alias is not posix_host
+        assert alias.name == 'linbox2'
+        assert alias.ssh_name == 'linbox2.example'
+        assert alias.self_name == posix_host.self_name
+        assert alias.n_cores == posix_host.n_cores
+
+    def test_base_host_unchanged(self, network, posix_host):
+        network.add_host_alias('linbox', 'linbox2', ssh_name='linbox2.example')
+        assert posix_host.name == 'linbox'
+        assert posix_host.ssh_name == 'linbox.example'
+
+    def test_base_given_as_host_info(self, network, windows_host):
+        network.add_host_alias(windows_host, 'winalias')
+        assert network.hosts['winalias'].self_name == 'WINBOX'
+
+    def test_partitions_shared_with_base(self, cluster_host, network):
+        """Docstring: a shallow copy, so partition info is synchronized"""
+        network.add_host_alias('login', 'login2', ssh_name='login2.cluster')
+        network.add_partition('login', 'new', {'n9': 4})
+        assert set(network.hosts['login2'].partitions) == {'main', 'gpu', 'new'}
+        assert network.get('login2/new') is cluster_host.partitions['new']
+
+    def test_unknown_base(self, network):
+        with pytest.raises(UnknownHostError):
+            network.add_host_alias('nobody', 'alias')
+
+
+# ------------------------- NetworkInfo: lookups ------------------------- #
+
+class TestGetHost:
+    def test_by_name(self, network, posix_host):
+        assert network.get_host('linbox') is posix_host
+
+    def test_case_insensitive(self, network, windows_host):
+        assert network.get_host('WinBox') is windows_host
+
+    def test_unknown_gives_none(self, network):
+        assert network.get_host('nobody') is None
+
+    def test_not_by_self_name(self, network):
+        """Lookups are by friendly name; the self_name 'linbox.example' is not a key"""
+        assert network.get_host('linbox.example') is None
+
+
+class TestGet:
+    def test_host(self, network, posix_host):
+        assert network.get('linbox') is posix_host
+
+    def test_host_case_insensitive(self, network, posix_host):
+        assert network.get('LINBOX') is posix_host
+
+    def test_partition(self, cluster_host, network):
+        assert network.get('login/gpu') is cluster_host.partitions['gpu']
+
+    def test_host_with_partitions_gives_host_by_default(self, cluster_host, network):
+        assert network.get('login') is cluster_host
+
+    def test_prefer_default_partition(self, cluster_host, network):
+        assert network.get('login', prefer_default_partition=True) is cluster_host.partitions['main']
+
+    def test_prefer_default_partition_without_default(self, network, posix_host):
+        network.add_partition('linbox', 'gpu', {'g1': 8})
+        assert network.get('linbox', prefer_default_partition=True) is posix_host
+
+    def test_explicit_partition_beats_default(self, cluster_host, network):
+        assert network.get('login/gpu', prefer_default_partition=True) is cluster_host.partitions['gpu']
+
+    def test_unknown_host(self, network):
+        with pytest.raises(UnknownHostError, match='nobody'):
+            network.get('nobody')
+        with pytest.raises(UnknownHostError):
+            network.get('nobody/main')
+
+    def test_unknown_partition(self, cluster_host, network):
+        with pytest.raises(UnknownPartitionError, match='debug'):
+            network.get('login/debug')
+
+    def test_lookup_errors_are_key_errors(self, network):
+        """Unlike get_host, which returns None; both error types subclass KeyError"""
+        with pytest.raises(KeyError):
+            network.get('nobody')
+
+
+# ------------------------- NetworkInfo: localhost ------------------------- #
+
+class TestFindLocalhost:
+    def test_by_self_name(self, network, posix_host, set_hostname):
+        set_hostname('linbox.example')
+        assert network.find_localhost() is posix_host
+
+    def test_none_when_no_entry_matches(self, windows_host, posix_host, set_hostname):
+        set_hostname('elsewhere')
+        assert NetworkInfo(windows_host, posix_host).find_localhost() is None
+
+    def test_named_entry_preferred(self, network, set_hostname):
+        """Two entries for the same machine: the named one is used"""
+        network.add_host_alias('linbox', 'linbox_alt', ssh_name='alt.example')
+        set_hostname('linbox.example')
+        assert network.find_localhost(name='linbox_alt') is network.hosts['linbox_alt']
+
+    def test_named_entry_must_match_hostname(self, network, set_hostname):
+        set_hostname('linbox.example')
+        with pytest.raises(ValueError):
+            network.find_localhost(name='winbox')
+
+    def test_unknown_name_falls_back_to_self_name(self, network, posix_host, set_hostname):
+        set_hostname('linbox.example')
+        assert network.find_localhost(name='nobody') is posix_host
+
+
+class TestAddLocalhost:
+    def test_alias_of_matching_entry(self, windows_host, posix_host, set_hostname):
+        set_hostname('linbox.example')
+        net = NetworkInfo(windows_host, posix_host)
+        net.add_localhost()
+        localhost = net.hosts['localhost']
+        assert localhost is not posix_host
+        assert localhost.self_name == 'linbox.example'
+        assert localhost.ssh_name == 'linbox.example'
+        assert localhost.partitions is posix_host.partitions
+        assert net.hosts['linbox'] is posix_host
+        assert not localhost.autogenerated
+
+    def test_name_conflicting_with_hostname(self, windows_host, posix_host, set_hostname):
+        set_hostname('linbox.example')
+        with pytest.raises(ValueError):
+            NetworkInfo(windows_host, posix_host).add_localhost(name='winbox')
+
+    def test_new_entry_when_no_match(self, windows_host, posix_host, fresh_localhost_info):
+        net = NetworkInfo(windows_host, posix_host)
+        net.add_localhost()
+        assert set(net.hosts) == {'winbox', 'linbox', 'mybox', 'localhost'}
+        assert net.hosts['mybox'] is host_info.get_localhost_info()
+        assert net.hosts['localhost'].self_name == 'MyBox'
+        assert net.hosts['localhost'].autogenerated
+
+    def test_new_entry_uses_given_name(self, windows_host, posix_host, fresh_localhost_info, set_hostname):
+        set_hostname('ThisBox')
+        net = NetworkInfo(windows_host, posix_host)
+        net.add_localhost(name='mybox')
+        assert 'mybox' in net.hosts
+        assert net.hosts['mybox'].self_name == 'ThisBox'
+
+
+class TestGetLocalhost:
+    def test_existing_entry(self, network, local_host):
+        assert network.get_localhost() is local_host
+
+    def test_added_on_demand(self, windows_host, posix_host, set_hostname):
+        set_hostname('WINBOX')
+        net = NetworkInfo(windows_host, posix_host)
+        localhost = net.get_localhost()
+        assert net.hosts['localhost'] is localhost
+        assert localhost.self_name == 'WINBOX'
+        assert localhost.is_pc
+        assert localhost.is_local
+
+    def test_localhost_resolvable_with_get(self, network, local_host):
+        assert network.get('localhost') is local_host
+
+
+# ------------------------- NetworkInfo: display ------------------------- #
+
+class TestDisplay:
+    def test_str_lists_hosts_and_partitions(self, cluster_host, network):
+        text = str(network)
+        assert text.startswith('NetworkInfo with hosts:')
+        for name in ['winbox', 'linbox', 'login', 'login.cluster']:
+            assert name in text
+        assert 'main, gpu' in text
+
+    def test_repr_lists_host_reprs(self, windows_host, posix_host):
+        text = repr(NetworkInfo(windows_host, posix_host))
+        assert text == f'NetworkInfo({windows_host!r}, {posix_host!r})'
+
+
+# ------------------------- get_cpu_limits ------------------------- #
+
+class TestGetCpuLimits:
+    def test_plain_host(self, network):
+        assert get_cpu_limits(network, 'linbox') == (16, 16)
+
+    def test_host_name_case_insensitive(self, network):
+        assert get_cpu_limits(network, 'WINBOX') == (8, 8)
+
+    def test_explicit_partition(self, cluster_host, network):
+        assert get_cpu_limits(network, 'login', partition='gpu') == (64, 64)
+
+    def test_default_partition(self, cluster_host, network):
+        """Total cores over node01 and node02, but a single job only fits on the smaller node"""
+        assert get_cpu_limits(network, 'login') == (48, 16)
+
+    def test_unknown_host(self, network):
+        with pytest.raises(RuntimeError, match='nobody'):
+            get_cpu_limits(network, 'nobody')
+
+    def test_unknown_partition(self, cluster_host, network):
+        with pytest.raises(RuntimeError, match='debug'):
+            get_cpu_limits(network, 'login', partition='debug')
+
+
+# ------------------------- global network hosts ------------------------- #
+
+class TestGlobalNetworkHosts:
+    def test_network_fixture_installed(self, network):
+        assert host_info.get_network_hosts() is network
+
+    def test_set_and_get(self, network):
+        """(the network fixture restores the original global afterwards)"""
+        new_net = NetworkInfo()
+        host_info.set_network_hosts(new_net)
+        assert host_info.get_network_hosts() is new_net
