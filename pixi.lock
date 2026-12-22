@@ -553,7 +553,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/zarr-3.4.1-pyhc364b38_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/zipp-4.1.0-pyhcf101f3_0.conda
       - conda_source: caiman[bac52c4d] @ git+https://github.com/proektlab/caiman?branch=new-dev#fff593a75f4ccc14dfb7093c14814d939cdb0f2d
-      - conda_source: cmcode[0cd2ea6d] @ .
+      - conda_source: cmcode[51c3760a] @ .
       - conda_source: fastplotlib[6b12de98] @ git+https://github.com/ethanbb/fastplotlib?branch=a16-numpy2#4800d3133247ad91bf1e62d74d16cdadc80c4c79
       - conda_source: mesmerize-core[3a2c935e] @ git+https://github.com/proektlab/mesmerize-core?branch=new-dev#b156374541b28bd471f866d906afea7a2f2d49e5
       - conda_source: mesmerize-viz[4e1f986b] @ git+https://github.com/proektlab/mesmerize-viz?branch=master#2fce5f2347e5cf9e5de20898e3d738e0e60416aa
@@ -1116,7 +1116,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/zarr-3.3.0-pyhc364b38_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/zipp-4.1.0-pyhcf101f3_0.conda
       - conda_source: caiman[bac52c4d] @ git+https://github.com/proektlab/caiman?branch=new-dev#fff593a75f4ccc14dfb7093c14814d939cdb0f2d
-      - conda_source: cmcode[0cd2ea6d] @ .
+      - conda_source: cmcode[51c3760a] @ .
       - conda_source: fastplotlib[6b12de98] @ git+https://github.com/ethanbb/fastplotlib?branch=a16-numpy2#4800d3133247ad91bf1e62d74d16cdadc80c4c79
       - conda_source: mesmerize-core[3a2c935e] @ git+https://github.com/proektlab/mesmerize-core?branch=new-dev#b156374541b28bd471f866d906afea7a2f2d49e5
       - conda_source: mesmerize-viz[4e1f986b] @ git+https://github.com/proektlab/mesmerize-viz?branch=master#2fce5f2347e5cf9e5de20898e3d738e0e60416aa
@@ -1586,7 +1586,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/zlib-ng-2.3.3-h31dac16_1.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/zstd-1.5.7-hf451053_7.conda
       - conda_source: caiman[129d787c] @ git+https://github.com/proektlab/caiman?branch=new-dev#fff593a75f4ccc14dfb7093c14814d939cdb0f2d
-      - conda_source: cmcode[50d0f62b] @ .
+      - conda_source: cmcode[449121d8] @ .
       - conda_source: fastplotlib[c4f91128] @ git+https://github.com/ethanbb/fastplotlib?branch=a16-numpy2#4800d3133247ad91bf1e62d74d16cdadc80c4c79
       - conda_source: mesmerize-core[737b7a32] @ git+https://github.com/proektlab/mesmerize-core?branch=new-dev#b156374541b28bd471f866d906afea7a2f2d49e5
       - conda_source: mesmerize-viz[10c1f593] @ git+https://github.com/proektlab/mesmerize-viz?branch=master#2fce5f2347e5cf9e5de20898e3d738e0e60416aa
@@ -2041,7 +2041,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/win-64/zlib-ng-2.3.3-h0261ad2_1.conda
       - conda: https://conda.anaconda.org/conda-forge/win-64/zstd-1.5.7-h534d264_7.conda
       - conda_source: caiman[b54d91c3] @ git+https://github.com/proektlab/caiman?branch=new-dev#fff593a75f4ccc14dfb7093c14814d939cdb0f2d
-      - conda_source: cmcode[f5858d6e] @ .
+      - conda_source: cmcode[59e9957e] @ .
       - conda_source: fastplotlib[bdc7bfc0] @ git+https://github.com/ethanbb/fastplotlib?branch=a16-numpy2#4800d3133247ad91bf1e62d74d16cdadc80c4c79
       - conda_source: mesmerize-core[330327c8] @ git+https://github.com/proektlab/mesmerize-core?branch=new-dev#b156374541b28bd471f866d906afea7a2f2d49e5
       - conda_source: mesmerize-viz[895aff6f] @ git+https://github.com/proektlab/mesmerize-viz?branch=master#2fce5f2347e5cf9e5de20898e3d738e0e60416aa
@@ -2511,7 +2511,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/win-64/zlib-ng-2.3.3-h0261ad2_1.conda
       - conda: https://conda.anaconda.org/conda-forge/win-64/zstd-1.5.7-h534d264_7.conda
       - conda_source: caiman[b54d91c3] @ git+https://github.com/proektlab/caiman?branch=new-dev#fff593a75f4ccc14dfb7093c14814d939cdb0f2d
-      - conda_source: cmcode[f5858d6e] @ .
+      - conda_source: cmcode[59e9957e] @ .
       - conda_source: fastplotlib[bdc7bfc0] @ git+https://github.com/ethanbb/fastplotlib?branch=a16-numpy2#4800d3133247ad91bf1e62d74d16cdadc80c4c79
       - conda_source: mesmerize-core[330327c8] @ git+https://github.com/proektlab/mesmerize-core?branch=new-dev#b156374541b28bd471f866d906afea7a2f2d49e5
       - conda_source: mesmerize-viz[895aff6f] @ git+https://github.com/proektlab/mesmerize-viz?branch=master#2fce5f2347e5cf9e5de20898e3d738e0e60416aa
@@ -3080,7 +3080,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/zarr-3.3.0-pyhc364b38_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/zipp-4.1.0-pyhcf101f3_0.conda
       - conda_source: caiman[bac52c4d] @ git+https://github.com/proektlab/caiman?branch=new-dev#fff593a75f4ccc14dfb7093c14814d939cdb0f2d
-      - conda_source: cmcode[0cd2ea6d] @ .
+      - conda_source: cmcode[51c3760a] @ .
       - conda_source: fastplotlib[6b12de98] @ git+https://github.com/ethanbb/fastplotlib?branch=a16-numpy2#4800d3133247ad91bf1e62d74d16cdadc80c4c79
       - conda_source: mesmerize-core[3a2c935e] @ git+https://github.com/proektlab/mesmerize-core?branch=new-dev#b156374541b28bd471f866d906afea7a2f2d49e5
       - conda_source: mesmerize-viz[4e1f986b] @ git+https://github.com/proektlab/mesmerize-viz?branch=master#2fce5f2347e5cf9e5de20898e3d738e0e60416aa
@@ -3584,7 +3584,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/zlib-ng-2.3.3-hed4e4f5_1.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/zstd-1.5.7-hbf9d68e_6.conda
       - conda_source: caiman[129d787c] @ git+https://github.com/proektlab/caiman?branch=new-dev#fff593a75f4ccc14dfb7093c14814d939cdb0f2d
-      - conda_source: cmcode[50d0f62b] @ .
+      - conda_source: cmcode[449121d8] @ .
       - conda_source: fastplotlib[c4f91128] @ git+https://github.com/ethanbb/fastplotlib?branch=a16-numpy2#4800d3133247ad91bf1e62d74d16cdadc80c4c79
       - conda_source: mesmerize-core[737b7a32] @ git+https://github.com/proektlab/mesmerize-core?branch=new-dev#b156374541b28bd471f866d906afea7a2f2d49e5
       - conda_source: mesmerize-viz[10c1f593] @ git+https://github.com/proektlab/mesmerize-viz?branch=master#2fce5f2347e5cf9e5de20898e3d738e0e60416aa
@@ -4054,7 +4054,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/win-64/zlib-ng-2.3.3-h0261ad2_1.conda
       - conda: https://conda.anaconda.org/conda-forge/win-64/zstd-1.5.7-h534d264_7.conda
       - conda_source: caiman[b54d91c3] @ git+https://github.com/proektlab/caiman?branch=new-dev#fff593a75f4ccc14dfb7093c14814d939cdb0f2d
-      - conda_source: cmcode[f5858d6e] @ .
+      - conda_source: cmcode[59e9957e] @ .
       - conda_source: fastplotlib[bdc7bfc0] @ git+https://github.com/ethanbb/fastplotlib?branch=a16-numpy2#4800d3133247ad91bf1e62d74d16cdadc80c4c79
       - conda_source: mesmerize-core[330327c8] @ git+https://github.com/proektlab/mesmerize-core?branch=new-dev#b156374541b28bd471f866d906afea7a2f2d49e5
       - conda_source: mesmerize-viz[895aff6f] @ git+https://github.com/proektlab/mesmerize-viz?branch=master#2fce5f2347e5cf9e5de20898e3d738e0e60416aa
@@ -29272,10 +29272,79 @@ packages:
   - conda: https://conda.anaconda.org/conda-forge/noarch/setuptools-84.0.0-pyh332efcf_0.conda
   - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026c-h151e31d_0.conda
   - conda: https://conda.anaconda.org/conda-forge/noarch/wheel-0.48.0-pyhd8ed1ab_0.conda
-- conda_source: cmcode[0cd2ea6d] @ .
+- conda_source: cmcode[449121d8] @ .
   variants:
     target_platform: noarch
   depends:
+  - anyio
+  - asyncssh
+  - bokeh <3.9
+  - caiman >=1.10.0
+  - cellpose
+  - dask-core
+  - datashader
+  - fastplotlib
+  - fastplotlib
+  - h5py
+  - holoviews >=1.23.1
+  - ipympl
+  - ipywidgets >=8.0.0,<9
+  - jupyter
+  - jupyter-rfb >=0.4.1,<1
+  - jupyter_bokeh
+  - jupyterlab
+  - mesmerize-core
+  - mesmerize-viz
+  - mslex
+  - nest-asyncio
+  - optype
+  - optype-numpy
+  - py-opencv
+  - pydantic
+  - pyqtgraph
+  - python *
+  - python >=3.12
+  - pytorch
+  - scipy-stubs
+  - sidecar
+  - tabulate
+  - tk
+  - typing_extensions
+  extra_depends:
+    dev:
+    - pytest
+  source_depends:
+    fastplotlib:
+      git: https://github.com/ethanbb/fastplotlib
+      branch: a16-numpy2
+    mesmerize-viz:
+      git: https://github.com/proektlab/mesmerize-viz
+      branch: master
+  host_packages:
+  - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.11.20-hbd8a1cb_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/noarch/python_abi-3.15-9_cp315.conda
+  - conda: https://conda.anaconda.org/conda-forge/noarch/setuptools-84.2.1-pyhe730653_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/bzip2-1.0.8-h4e30115_10.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libcxx-23.1.6-hc645fd0_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libedit-3.1.20260512-pl5321h26f1114_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libexpat-2.11.0-h367fcd6_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libffi-3.7.0-h47dc5ef_1.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/liblzma-5.8.3-h8088a28_1.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libmpdec-4.0.0-h84a0fba_2.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libsqlite-3.54.1-h34a968b_101.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libzlib-1.3.2-h8088a28_3.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/ncurses-6.6-he64c551_1.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/openssl-3.6.5-h55eecbc_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/python-3.15.2-h3dc335a_103_cp315.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/tk-8.6.13-hbeba79b_4.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/uv-0.13.10-h4a07e35_1.conda
+  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/zstd-1.6.0-hc9dc16f_0.conda
+- conda_source: cmcode[51c3760a] @ .
+  variants:
+    target_platform: noarch
+  depends:
+  - anyio
   - asyncssh
   - bokeh <3.9
   - caiman >=1.10.0
@@ -29344,77 +29413,11 @@ packages:
   - conda: https://conda.anaconda.org/conda-forge/noarch/python_abi-3.15-9_cp315.conda
   - conda: https://conda.anaconda.org/conda-forge/noarch/setuptools-84.2.1-pyhe730653_0.conda
   - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
-- conda_source: cmcode[50d0f62b] @ .
+- conda_source: cmcode[59e9957e] @ .
   variants:
     target_platform: noarch
   depends:
-  - asyncssh
-  - bokeh <3.9
-  - caiman >=1.10.0
-  - cellpose
-  - dask-core
-  - datashader
-  - fastplotlib
-  - fastplotlib
-  - h5py
-  - holoviews >=1.23.1
-  - ipympl
-  - ipywidgets >=8.0.0,<9
-  - jupyter
-  - jupyter-rfb >=0.4.1,<1
-  - jupyter_bokeh
-  - jupyterlab
-  - mesmerize-core
-  - mesmerize-viz
-  - mslex
-  - nest-asyncio
-  - optype
-  - optype-numpy
-  - py-opencv
-  - pydantic
-  - pyqtgraph
-  - python *
-  - python >=3.12
-  - pytorch
-  - scipy-stubs
-  - sidecar
-  - tabulate
-  - tk
-  - typing_extensions
-  extra_depends:
-    dev:
-    - pytest
-  source_depends:
-    fastplotlib:
-      git: https://github.com/ethanbb/fastplotlib
-      branch: a16-numpy2
-    mesmerize-viz:
-      git: https://github.com/proektlab/mesmerize-viz
-      branch: master
-  host_packages:
-  - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.11.20-hbd8a1cb_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/noarch/python_abi-3.15-9_cp315.conda
-  - conda: https://conda.anaconda.org/conda-forge/noarch/setuptools-84.2.1-pyhe730653_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/bzip2-1.0.8-h4e30115_10.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libcxx-23.1.6-hc645fd0_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libedit-3.1.20260512-pl5321h26f1114_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libexpat-2.11.0-h367fcd6_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libffi-3.7.0-h47dc5ef_1.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/liblzma-5.8.3-h8088a28_1.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libmpdec-4.0.0-h84a0fba_2.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libsqlite-3.54.1-h34a968b_101.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libzlib-1.3.2-h8088a28_3.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/ncurses-6.6-he64c551_1.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/openssl-3.6.5-h55eecbc_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/python-3.15.2-h3dc335a_103_cp315.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/tk-8.6.13-hbeba79b_4.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/uv-0.13.10-h4a07e35_1.conda
-  - conda: https://conda.anaconda.org/conda-forge/osx-arm64/zstd-1.6.0-hc9dc16f_0.conda
-- conda_source: cmcode[f5858d6e] @ .
-  variants:
-    target_platform: noarch
-  depends:
+  - anyio
   - asyncssh
   - bokeh <3.9
   - caiman >=1.10.0
