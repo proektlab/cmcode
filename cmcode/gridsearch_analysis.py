@@ -1,10 +1,12 @@
 """
 Functions for doing grid searches of parameters using mesmerize-core
 """
+from copy import copy
 from itertools import product
 import os
 from pathlib import Path
-from typing import Any, Optional, Iterable, Union, Mapping, Sequence, cast
+from typing import Any, Optional, Union, cast
+from collections.abc import Iterable, Mapping, Sequence
 
 import matplotlib.pyplot as plt
 
@@ -36,16 +38,24 @@ def do_cnmf_gridsearch(sessdata: 'cma.SessionAnalysis', params_to_search: Union[
     # set CPUs in environment variable before starting
     n_procs_var = 'MESMERIZE_N_PROCESSES'
     if backend == 'slurm' and cpus_available is not None:
+        cpus_available -= 1
         cpus_per_job = cpus_available // len(param_dicts)
         if max_cpus_per_job is not None:
             cpus_per_job = min(cpus_per_job, max_cpus_per_job)
-        cpus_per_job = max(1, cpus_per_job - 1)
+        cpus_per_job = max(1, cpus_per_job)
         os.environ[n_procs_var] = str(cpus_per_job)
     elif n_procs_var in os.environ:
         del os.environ[n_procs_var]
 
     procs: list[Waitable] = []
     uuids = []
+
+    # get up to the point of doing CNMF for original parameters if necessary
+    if sessdata.last_valid_stage < cmp.AnalysisStage.CONVERT:
+        sessdata.convert_to_tif()
+    
+    if sessdata.last_valid_stage < cmp.AnalysisStage.TRANSPOSE:
+        sessdata.do_motion_correction()
 
     for param_dict in param_dicts:
         param_changes: dict[str, dict[str, Any]] = {}
@@ -54,16 +64,18 @@ def do_cnmf_gridsearch(sessdata: 'cma.SessionAnalysis', params_to_search: Union[
                 param_changes[group] = {}
             param_changes[group][key] = val
         
-        sessdata.update_params(param_changes)
+        # copy so the original params stay intact
+        run_sessdata = copy(sessdata)
+        run_sessdata.update_params(param_changes)
 
         # get up to the point of doing CNMF for these parameters if necessary
-        if sessdata.last_valid_stage < cmp.AnalysisStage.CONVERT:
-            sessdata.convert_to_tif()
+        if run_sessdata.last_valid_stage < cmp.AnalysisStage.CONVERT:
+            run_sessdata.convert_to_tif()
         
-        if sessdata.last_valid_stage < cmp.AnalysisStage.TRANSPOSE:
-            sessdata.do_motion_correction()
+        if run_sessdata.last_valid_stage < cmp.AnalysisStage.TRANSPOSE:
+            run_sessdata.do_motion_correction()
 
-        uuid, proc = sessdata.start_cnmf_with_mescore(backend=backend, wait=False, partition=partition)
+        uuid, proc = run_sessdata.start_cnmf_with_mescore(backend=backend, wait=False, partition=partition)
 
         uuids.append(uuid)
         procs.append(proc)
@@ -109,7 +121,7 @@ class GridsearchError(RuntimeError):
 
 def make_contour_pdf(batch: types.MescoreBatch, uuid: str):
     """Produce PDF of contours for a given batch item, with accepted/rejected ROIs marked."""
-    res_series: types.MescoreSeries = batch.loc[batch.uuid == uuid, :].iloc[0]  # type: ignore
+    res_series: types.MescoreSeries = batch.loc[batch.uuid == uuid, :].iloc[0]
     corr_bg = res_series.caiman.get_corr_image()
     cnmf = res_series.cnmf.get_output()
     output_dir = Path(res_series.cnmf.get_output_path()).parent

@@ -1,7 +1,8 @@
 """Customized versions of caiman functions (visualizations etc.)"""
+from collections.abc import Sequence, Mapping
 from itertools import repeat, combinations
 import logging
-from typing import cast, Sequence, Union, Literal, Optional
+from typing import cast, Union, Literal, Optional, Any
 
 import cv2
 from kap._assignment import k_assignment
@@ -62,12 +63,14 @@ def my_plot_contours(est: cnmf.Estimates, img=None, idx=None, thr_method='max',
         assert isinstance(ax, Axes)
     else:
         plt.sca(ax)
+        fig = ax.get_figure(root=True)
+        assert fig is not None
 
     if params is not None:
-        fig.suptitle('min_SNR=%1.2f, rval_thr=%1.2f, use_cnn=%i'
-                        %(params.quality['min_SNR'],
-                        params.quality['rval_thr'],
-                        int(params.quality['use_cnn'])))
+        fig.suptitle(
+            f'min_SNR={params.quality["min_SNR"]:1.2f}, '
+            f'rval_thr={params.quality["rval_thr"]:1.2f}, '
+            f'use_cnn={int(params.quality['use_cnn']):d}')
     if idx is None:
         my_vis_plot_contours(A, img, coordinates=est.coordinates,
                              display_numbers=display_numbers,
@@ -78,14 +81,14 @@ def my_plot_contours(est: cnmf.Estimates, img=None, idx=None, thr_method='max',
         coor_g = [est.coordinates[cr] for cr in idx]
         bad = list(set(range(len(est.coordinates))) - set(idx))
         coor_b = [est.coordinates[cr] for cr in bad]
-        my_vis_plot_contours(A[:, idx], img,    # type: ignore
+        my_vis_plot_contours(A[:, idx], img,
                              coordinates=coor_g,
                              display_numbers=display_numbers,
                              inds_for_numbers=idx,
                              colors=accept_color,
                              cmap=cmap, vmin=vmin, vmax=vmax)
 
-        my_vis_plot_contours(A[:, bad], img,    # type: ignore
+        my_vis_plot_contours(A[:, bad], img,
                              coordinates=coor_b,
                              display_numbers=display_numbers,
                              inds_for_numbers=bad,
@@ -100,7 +103,7 @@ def my_plot_contours(est: cnmf.Estimates, img=None, idx=None, thr_method='max',
 
 def my_vis_plot_contours(A, Cn, thr=None, thr_method='max', maxthr=0.2, nrgthr=0.9, display_numbers=True, max_number=None,
                          cmap=None, colors='w', vmin=None, vmax=None, coordinates=None, inds_for_numbers=None,
-                         contour_args={}, number_args={}, **kwargs):
+                         contour_args: Optional[Mapping[str, Any]] = None, number_args: Optional[Mapping[str, Any]] = None, **kwargs):
     """
     Modifications from visualization.plot_contours:
      - A/Cn can be 3D; the resulting plot has planes concatenated along the X axis.
@@ -154,7 +157,7 @@ def my_vis_plot_contours(A, Cn, thr=None, thr_method='max', maxthr=0.2, nrgthr=0
         thr_method = 'nrg'
 
     for key in ['c', 'colors', 'line_color']:
-        if key in kwargs.keys():
+        if key in kwargs:
             colors = kwargs[key]
             kwargs.pop(key)
 
@@ -177,10 +180,10 @@ def my_vis_plot_contours(A, Cn, thr=None, thr_method='max', maxthr=0.2, nrgthr=0
     if inds_for_numbers is None:
         inds_for_numbers = range(max_number)
 
-    for num, c in zip(inds_for_numbers, coordinates):
-        ax.plot(*c['coordinates'].T, c=colors, **contour_args)
-        if display_numbers:
-            ax.text(c['CoM'][1], c['CoM'][0], str(num), color=colors, clip_on=True, **number_args)
+    for i, c in enumerate(coordinates):
+        ax.plot(*c['coordinates'].T, c=colors, **contour_args or {})
+        if display_numbers and i < len(inds_for_numbers):
+            ax.text(c['CoM'][1], c['CoM'][0], str(inds_for_numbers[i]), color=colors, clip_on=True, **number_args or {})
 
     return coordinates
 
@@ -207,13 +210,13 @@ def my_get_contours(A, dims, thr: Optional[float] = None, thr_method: Optional[s
         flipped = True
 
     for c in coordinates:
-        if c['coordinates'].size == 0 or all(np.all(np.isnan(coords)) for coords in c['coordinates']):
+        if len(c['coordinates']) == 0 or all(np.all(np.isnan(coords)) for coords in c['coordinates']):
             # empty contour
             c['coordinates'] = np.array([])
             c['CoM'] = np.array([np.nan, np.nan])
             c['bbox'] = [np.nan] * 4
             if is3D:
-                c['coordinates_3d'] = [np.array([]) for _ in dims[2]]
+                c['coordinates_3d'] = [np.array([]) for _ in range(dims[2])]
             continue
 
         if is3D:
@@ -298,7 +301,7 @@ def compute_matching_performance(n1: int, n2: int, n_matched: int) -> dict[str, 
     FP = n2 - n_matched
     TN = 0
 
-    performance = dict()
+    performance = {}
     with np.errstate(divide='ignore', invalid='ignore'):  # allow division by 0
         performance['recall'] = np.array(TP) / (TP + FN)
         performance['precision'] = np.array(TP) / (TP + FP)
@@ -307,14 +310,12 @@ def compute_matching_performance(n1: int, n2: int, n_matched: int) -> dict[str, 
     return performance
 
 
-def my_extract_binary_masks_from_structural_channel(Y: Union[onp.Array2D[np.floating], onp.Array3D[np.floating]],
-                                                    blur_type: Literal['box', 'gaussian'] = 'gaussian',
-                                                    blur_gSig_multiple: Optional[float] = None,
-                                                    min_area_size: int = 30,
-                                                    min_hole_size: int = 15,
-                                                    gSig: Union[int, Sequence[int]] = 5,
-                                                    expand_method: str = 'closing',
-                                                    selem: np.ndarray = np.ones((3, 3))) -> tuple[csc_array[np.bool_], np.ndarray]:
+def my_extract_binary_masks_from_structural_channel(
+    Y: Union[onp.Array2D[np.floating], onp.Array3D[np.floating]],
+    blur_type: Literal['box', 'gaussian'] = 'gaussian', blur_gSig_multiple: Optional[float] = None,
+    min_area_size: int = 30, min_hole_size: int = 15,
+    gSig: Union[int, Sequence[int]] = 5, expand_method: str = 'closing',
+    selem: np.ndarray = np.ones((3, 3))) -> tuple[csc_array[np.bool_], np.ndarray]:
     """
     Extract binary masks by using adaptive thresholding on a structural channel
     My version allows using multiple gSigs, where each subsequent iteration only considers areas not included in
@@ -401,7 +402,7 @@ def my_extract_binary_masks_from_structural_channel(Y: Union[onp.Array2D[np.floa
             if not np.any(occupied[temp_flat]):
                 occupied[temp_flat] = True
                 A.resize(features_added + 1, n_pix)
-                A.getrowview(features_added)[:] = temp_flat  # type: ignore
+                A.getrowview(features_added)[:] = temp_flat
                 features_added += 1
 
     return A.tocsr().T, mR
@@ -438,7 +439,7 @@ def compute_snr_gamma(C: onp.Array2D, YrA: onp.Array2D, use_loggamma=True,
 
     if N == 0:
         # Without this, numpy ranged syntax does not work correctly, and also N=0 is conceptually incoherent
-        raise Exception("FATAL: N=0 is not a valid value for compute_event_exceptionality()")
+        raise ValueError("FATAL: N=0 is not a valid value for compute_event_exceptionality()")
     
     if remove_baseline:
         logger.debug('Removing baseline from YrA')
@@ -457,9 +458,8 @@ def compute_snr_gamma(C: onp.Array2D, YrA: onp.Array2D, use_loggamma=True,
         for out, res in zip(logsf, map_fn(logsf_fn, args)):
             out[:] = res
     
-    # find most improbable sequence of N events using moving sum
-    logsf_cum = np.cumsum(logsf, 1)
-    logsf_seq = logsf_cum[:, N:] - logsf_cum[:, :-N]
+    # find most improbable sequence of N events using moving sum (note size is (width, height))
+    logsf_seq = cv2.boxFilter(logsf, ddepth=-1, ksize=(N, 1), normalize=False, borderType=cv2.BORDER_CONSTANT)
 
     # select the minimum value of log-probability for each trace
     fitness = np.nanmin(logsf_seq, 1)
@@ -560,12 +560,12 @@ def distance_masks_per_plane(
 
         # compute the Euclidean distances all at once first so we know which pairs to test
         dists = cdist(cmgt_comp, cmtest_comp)
-        dist_below_threshold = dists < max_dist
+        dist_above_threshold: onp.Array2D[np.bool_] = dists > max_dist
 
         if include_distance_in_cost:
-            D[~dist_below_threshold] = dists[~dist_below_threshold] / max_dist
+            D[dist_above_threshold] = dists[dist_above_threshold] / max_dist
 
-        for i, test_comp_mask in enumerate(dist_below_threshold):
+        for i, test_comp_mask in enumerate(~dist_above_threshold):
             # for each component of gt, compare only to test components that are near enough
             if ~np.any(test_comp_mask):
                 continue
@@ -591,7 +591,7 @@ def distance_masks_per_plane(
             D[i, test_comp_mask] = 1 - intersections[jac_valid] / unions[jac_valid]
 
         if np.any(np.isnan(D)):
-            raise Exception('Nan value produced. Error in inputs')
+            raise RuntimeError('Nan value produced. Error in inputs')
 
         D_s.append(D)
 
@@ -678,7 +678,7 @@ def get_ROIs_to_merge_w_dilation(
         if ensure_all_pairwise_corr and n_rois > 2:
             # use KAP to find fully connected cliques
             # set corrs below threshold to -inf
-            corrs_flattened[corrs_flattened < thr] = -np.inf
+            corrs_flattened[corrs_flattened <= thr] = -np.inf
             res = k_assignment(list(corrs_flattened), maximize=True, threshold=-1)
             for clique, tot_corr in zip(res.cliques, res.costs):
                 tot_corrs.append(tot_corr)

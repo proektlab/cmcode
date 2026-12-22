@@ -3,8 +3,8 @@ from collections.abc import Mapping, Sequence, Callable
 from dataclasses import dataclass
 from functools import partialmethod, partial, reduce
 import math
-from typing import Union, Optional, Any, Literal, TypeVar, overload, get_args
-from typing_extensions import Self
+from typing import Union, Optional, Any, Literal, overload
+from typing import Self
 
 import cv2
 from matplotlib.axes import Axes
@@ -18,7 +18,7 @@ from scipy.ndimage import median_filter
 from mesmerize_core.utils import Border
 
 from cmcode.util.scaled import ScaledDataFrame, ScaledSeries, ScaledPixels
-from cmcode.util.types import Integral, Real
+from cmcode.util.types import Real
 
 
 COLORS = {
@@ -160,8 +160,7 @@ class BorderSpec:
         else:
             return NotImplemented
 
-    __eq__ = partialmethod(_comparison_op, '__eq__')  # type: ignore
-    __ne__ = partialmethod(_comparison_op, '__ne__')  # type: ignore
+    __eq__ = partialmethod(_comparison_op, '__eq__')
     __lt__ = partialmethod(_comparison_op, '__lt__')
     __le__ = partialmethod(_comparison_op, '__le__')
     __gt__ = partialmethod(_comparison_op, '__gt__')
@@ -177,7 +176,7 @@ class BorderSpec:
     
     @classmethod
     def combine(cls, fn: Callable[[float, float], float],
-                border1: Union[None, Real, Self], border2: Union[None, Real, Self]) -> Self:
+                border1: Union[Real, Self, None], border2: Union[Real, Self, None]) -> Self:
         """Combine 2 borders into a BorderSpec by applying the given function to each pair of matching dimensions.""" 
         if isinstance(border1, Real):
             border1 = cls.equal(border1)
@@ -215,9 +214,9 @@ class BorderSpec:
 
     # center-related methods
     def center_point(self, shape: tuple[int, int]) -> tuple[float, float]:
-        """(Y, X) point in the center of borders, for a given shape"""
-        y_center = (self.top_subpix + shape[0] - self.bottom_subpix) / 2
-        x_center = (self.left_subpix + shape[1] - self.right_subpix) / 2
+        """(Y, X) point in the center of borders, for a given shape (where 0 = center of first pixel)"""
+        y_center = (self.top_subpix + shape[0] - self.bottom_subpix) / 2 - 0.5
+        x_center = (self.left_subpix + shape[1] - self.right_subpix) / 2 - 0.5
         return y_center, x_center
 
     @classmethod
@@ -241,8 +240,6 @@ class BorderSpec:
             returns ((source_start, source_end), (dest_start, dest_end)) for the given dimension
             (where start and end refer to the amount to clip from each side, not indices)
             """
-            center_coord = round(center_point[dim])
-
             if center_shape[dim] >= shape[dim] and edge_behavior == 'shift':
                 # use 0 border for source and center in dest
                 source_start = source_end = 0
@@ -251,7 +248,7 @@ class BorderSpec:
                 dest_end = to_clip_in_dest - dest_start
             else:
                 dest_start = dest_end = 0
-                source_start = center_coord - center_shape[dim] // 2
+                source_start = math.floor(center_point[dim] - center_shape[dim] / 2 + 1)
                 source_end = shape[dim] - center_shape[dim] - source_start
 
                 # shift or clip to fit if necessary
@@ -291,7 +288,7 @@ class BorderSpec:
     def centered_square(
         self, shape: tuple[int, int], size: int, edge_behavior: Literal['shift', 'clip'] = 'shift') -> tuple[Self, Self]:
         """
-        Get a square centered on the centered of this border, if possible, or shifted to stay within bounds
+        Get a square centered on the center of this border, if possible, or shifted to stay within bounds
         Returns (source_border, dest_border) (2nd output is a border for a destination image of size (size, size))
         """
         center = self.center_point(shape)
@@ -321,7 +318,10 @@ class BorderSpec:
     def slices(self, shape: Sequence[int]) -> tuple[slice, slice]:
         """Make indexing slices for these borders given an image shape"""
         shape2d = shape[:2]
-        return (slice(self.top, shape2d[0]-self.bottom), slice(self.left, shape2d[1]-self.right))
+        return (
+            slice(max(self.top, 0), max(shape2d[0]-max(self.bottom, 0), 0)),
+            slice(max(self.left, 0), max(shape2d[1]-max(self.right, 0), 0))
+        )
 
     def pad_widths(self) -> tuple[tuple[int, int], tuple[int, int]]:
         """Make pad_width to input to np.pad"""
@@ -342,6 +342,27 @@ class BorderSpec:
         mask = np.zeros(shape, dtype=np.bool_)
         mask[self.slices(shape)] = True
         return mask.ravel(order=order)
+
+    def excludes_points(
+        self, shape: tuple[int, int], points: onp.ArrayND[np.floating], dim_axis=-1) -> onp.ArrayND[np.bool_]:
+        """
+        Returns a mask for whether each given (Y/X) point is outside the border (points must have shape 2 along dim_axis)
+        Note, a value of 0 is in the *middle* of the first pixel; a value of shape[0]-1 is in the middle of the last pixel.
+        So e.g. with a border of 1, points < 0.5 or > shape[0]-1.5 would be excluded.
+        """
+        points = np.asarray(points)
+        if points.shape[dim_axis] != 2:
+            raise TypeError('points must have shape 2 along dim_axis')
+        
+        y_vals = np.take(points, 0, axis=dim_axis)
+        x_vals = np.take(points, 1, axis=dim_axis)
+
+        excluded_top = y_vals < self.top - 0.5
+        excluded_bottom = y_vals > shape[0] - self.bottom - 0.5
+        excluded_left = x_vals < self.left - 0.5
+        excluded_right = x_vals > shape[1] - self.right - 0.5
+        return excluded_top | excluded_bottom | excluded_left | excluded_right
+
 
 @dataclass(frozen=True)
 class BorderedImage:
@@ -597,9 +618,8 @@ def remap_points(
     return np.column_stack(mapped_vals)
 
 
-DataFrameType = TypeVar('DataFrameType', bound=pd.DataFrame)
-def remap_points_from_df(df: DataFrameType, x_remap: Optional[np.ndarray],
-                         y_remap: Optional[np.ndarray]) -> DataFrameType:
+def remap_points_from_df[DataFrameType: pd.DataFrame](
+    df: DataFrameType, x_remap: Optional[np.ndarray], y_remap: Optional[np.ndarray]) -> DataFrameType:
     """
     Map a set of points from one coordinate system to another using a nonrigid mapping
     There must be 2 columns called x and y. A copy will be returned with x and y mapped
@@ -625,7 +645,8 @@ def remap_points_from_df(df: DataFrameType, x_remap: Optional[np.ndarray],
 
         for orig_dtype, col_name, values in zip(orig_dtypes, ['y', 'x'], mapped_vals.T):
             col = ScaledSeries(
-                values, dtype=ScaledPixels(um_per_pixel=orig_dtype.um_per_pixel, dtype=orig_dtype.dtype))
+                values, index=df.index,
+                dtype=ScaledPixels(um_per_pixel=orig_dtype.um_per_pixel, dtype=orig_dtype.dtype))
             if (unit := orig_dtype.unit) is None:
                 raise RuntimeError(f'Inconsistent unit for columns {col_name}')
             setattr(df_mapped, col_name, col.to_unit(unit))
@@ -636,7 +657,7 @@ def remap_points_from_df(df: DataFrameType, x_remap: Optional[np.ndarray],
 
 
 def preprocess_proj_for_seed(mean_img: onp.Array2D[np.floating], med_w: int = 25,
-                             borders: list[BorderSpec] = [BorderSpec.equal(0)]) -> onp.Array2D[np.floating]:
+                             borders: Sequence[BorderSpec] = (BorderSpec.equal(0),)) -> onp.Array2D[np.floating]:
     """Make a brightness-normalized mean image for CNMF seed calculation"""
     concat_planes = len(borders)
 
@@ -647,24 +668,26 @@ def preprocess_proj_for_seed(mean_img: onp.Array2D[np.floating], med_w: int = 25
         center_slices = border.slices(plane.shape)
         center_part = plane[center_slices]
         local_med_img = median_filter(center_part, size=med_w)
-        mean_frac_img = center_part / local_med_img
-        mean_frac_img[np.isnan(mean_frac_img)] = 0
+        valid_pix = local_med_img != 0
+        mean_frac_img = np.zeros_like(center_part)
+        mean_frac_img[valid_pix] = center_part[valid_pix] / local_med_img[valid_pix]
         plane_corrected = np.zeros_like(plane)
         plane_corrected[center_slices] = mean_frac_img
         mean_frac_img_planes.append(plane_corrected)
     return np.concatenate(mean_frac_img_planes, axis=1)
 
 
-def calc_weighted_median(data: np.ndarray, weights: np.ndarray, axis=0):
+def calc_weighted_median(data: np.ndarray, weights: onp.Array1D[np.floating], axis=0):
     """See: https://github.com/nudomarinero/wquantiles/blob/master/wquantiles.py"""
     ind_sorted = np.argsort(data, axis=axis)
     data_sorted = np.take_along_axis(data, ind_sorted, axis=axis)
     weights_sorted = weights[ind_sorted]
 
     Sn = np.cumsum(weights_sorted, axis=axis)
-    Pn = (Sn - 0.5 * weights_sorted) / np.take(Sn, -1, axis=axis)
+    Pn = (Sn - 0.5 * weights_sorted) / np.take(Sn, [-1], axis=axis)
 
     # loop to use np.interp on vectors
+    axis = data.ndim + axis if axis < 0 else axis  # deal with negative axes
     Ni, Nj = data.shape[:axis], data.shape[axis+1:]
     res = np.empty(Ni + Nj)
     for ii in np.ndindex(Ni):

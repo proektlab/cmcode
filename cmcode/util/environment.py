@@ -1,7 +1,8 @@
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
-from typing import Iterable, Optional, Union
+from typing import Optional, Union
+from collections.abc import Iterable
 
 from cmcode.remote import host_info
 from cmcode.remote.host_info import NetworkInfo
@@ -23,10 +24,10 @@ class ComputingEnvironment:
     caiman_data_dir: Optional[Union[str, Path]] = field(
         default_factory=lambda: os.environ.get('CAIMAN_DATA')  # read from existing CAIMAN_DATA by default
     )
-    network_hosts: NetworkInfo = NetworkInfo()         # hosts available to do work
-    root_mappings: Iterable[paths.EquivalentPaths] = ()      # equivalent root paths
-    root_data_dir: Optional[Union[str, Path]] = None   # path with 'processed' and 'raw' folders (required to do anything)
-    ipyprofile_dir: Optional[Union[str, Path]] = None  # shared folder for ipyparallel
+    network_hosts: NetworkInfo = field(default_factory=NetworkInfo) # hosts available to do work
+    root_mappings: Iterable[paths.EquivalentPaths] = ()             # equivalent root paths
+    root_data_dir: Optional[Union[str, Path]] = None                # path with 'processed' and 'raw' folders (required to do anything)
+    ipyprofile_dir: Optional[Union[str, Path]] = None               # shared folder for ipyparallel
 
 
     def apply(self):

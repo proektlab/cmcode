@@ -1,12 +1,15 @@
 """Miscellaneous imaging data utilities"""
+from collections.abc import Sequence
 import glob
+from itertools import pairwise
 import os
 import re
 import logging
-from typing import Optional, Sequence, Union, cast
+from typing import Optional, Union, cast
 
 from caiman.utils import sbx_utils
 import numpy as np
+import optype.numpy as onp
 from numpy.typing import DTypeLike
 from tqdm import tqdm
 
@@ -43,7 +46,7 @@ def subinds_per_file(sbx_files: list[str], frames: Union[int, slice]
     # convert into slice for each individual recording
     frames_map: dict[int, slice] = {}
     step = abs(frames.step) if frames.step is not None else 1  # order doesn't matter
-    for i, (start, end) in enumerate(zip(cum_frames[:-1], cum_frames[1:])):
+    for i, (start, end) in enumerate(pairwise(cum_frames)):
         this_frames = frames_arr[(frames_arr >= start) & (frames_arr < end)]
         if len(this_frames) > 0:
             sub_start = min(this_frames) - start
@@ -93,29 +96,34 @@ def average_raw_frames(sbx_files: list[str], frames: Union[int, slice], *, chann
     return mean_data
 
 
-def get_trial_numbers_from_files(sbx_files: list[str]) -> tuple[np.ndarray, list[bool]]:
+def get_sess_ids_and_trial_numbers_from_files(
+    sbx_files: list[str]) -> tuple[onp.Array1D[np.integer], onp.Array1D[np.integer], onp.Array1D[np.bool_]]:
     """
-    Extract trial numbers from SBX filenames (with or without file extension)
-    1st output is the extracted numbers (int array)
-    2nd output is the boolean mask of which files had a trial number
+    Extract session IDs and trial numbers from SBX filenames (with or without file extension)
+    1st output is the extracted sess_ids (int array)
+    2nd output is the extracted numbers (int array)
+    3rd output is the boolean mask of which files had a trial number
     """
     filenames = [os.path.split(filepath)[1] for filepath in sbx_files]
-    trial_number_maybe_matches = [re.search(r'^[^_]+_\d+_(\d+)', fn) for fn in filenames]
+    trial_number_maybe_matches = [re.search(r'^[^_]+_(\d+)_(\d+)', fn) for fn in filenames]
     trial_number_matches = [m for m in trial_number_maybe_matches if m is not None]
-    trial_numbers = np.array([int(match.group(1)) for match in trial_number_matches])
-    return trial_numbers, [m is not None for m in trial_number_maybe_matches]
+    sess_ids = np.array([int(match.group(1)) for match in trial_number_matches], dtype=int)
+    trial_numbers = np.array([int(match.group(2)) for match in trial_number_matches], dtype=int)
+    return sess_ids, trial_numbers, np.array([m is not None for m in trial_number_maybe_matches], dtype=bool)
 
 
-def find_sess_sbx_files(mouse_id: Union[int, str], sess_id: Union[int, Sequence[int]],
-                        trials_to_include: Union[Optional[Sequence[int]], Sequence[Optional[Sequence[int]]]] = None,
-                        trials_to_exclude: Union[Optional[Sequence[int]], Sequence[Optional[Sequence[int]]]] = None,
-                        rec_type: str = 'learning_ppc', remove_ext: bool = False) -> tuple[list[str], np.ndarray]:
+def find_sess_sbx_files(mouse_id: int | str, sess_id: Integral | Sequence[Integral],
+                        trials_to_include: Sequence[int] | Sequence[Sequence[int] | None] | None = None,
+                        trials_to_exclude: Sequence[int] | Sequence[Sequence[int] | None] | None = None,
+                        rec_type: str = 'learning_ppc', remove_ext: bool = False
+                        ) -> tuple[list[str], onp.Array1D[np.integer], onp.Array1D[np.integer]]:
     """
     Gets a list of SBX files for the given mouse, session, etc. Removes the ".sbx" if remove_ext is true.
     If a list of sess_ids is given, returns a concatenated list of files from each session.
-    Also returns the (0-based) trial indices from the full set of trials from all requested sessions.
+    2nd output: session ID for each file
+    3rd output: 0-based trial index (within session) for each file
     """
-    if not isinstance(sess_id, Sequence) and (isinstance(sess_id, int) or np.ndim(sess_id) == 0):  # include numpy scalars
+    if not isinstance(sess_id, Sequence) and (isinstance(sess_id, Integral) or np.ndim(sess_id) == 0):  # include numpy scalars
         sess_id = [sess_id]
         if not (trials_to_include is None or all(isinstance(tr, Integral) for tr in trials_to_include)):
             raise TypeError('trials_to_include cannot be a list of lists or None if a scalar session is passed')
@@ -146,8 +154,8 @@ def find_sess_sbx_files(mouse_id: Union[int, str], sess_id: Union[int, Sequence[
 
     image_dir = paths.get_raw_dir(mouse_id, rec_type)
 
-    trial_number_offset = 0
-    numbers_per_sess: list[np.ndarray] = []
+    numbers_per_sess: list[onp.Array1D[np.integer]] = []
+    sess_ids_per_sess: list[onp.Array1D[np.integer]] = []
     sbx_files_all: list[str] = []
 
     for this_sess_id, tr_in, tr_ex in zip(sess_id, trials_to_include_each, trials_to_exclude_each):
@@ -156,10 +164,9 @@ def find_sess_sbx_files(mouse_id: Union[int, str], sess_id: Union[int, Sequence[
             os.path.join(image_dir, f'{mouse_id}_{this_sess_id:03d}_*.sbx')))
 
         # remove any files that don't have a trial number for some reason
-        trial_numbers, b_valid = get_trial_numbers_from_files(sbx_files)
-        this_sess_n_trials = trial_numbers.size
+        _, trial_numbers, b_valid = get_sess_ids_and_trial_numbers_from_files(sbx_files)
         sbx_files = [f for f, bv in zip(sbx_files, b_valid) if bv]
-        if not all(b_valid):
+        if not np.all(b_valid):
             logging.warning(f'Ignoring {sum(~np.array(b_valid))} .sbx files with no trial number')
 
         # apply trials_to_include
@@ -182,9 +189,10 @@ def find_sess_sbx_files(mouse_id: Union[int, str], sess_id: Union[int, Sequence[
         if remove_ext:
             sbx_files = [os.path.splitext(f)[0] for f in sbx_files]
 
-        numbers_per_sess.append(trial_numbers + trial_number_offset)
-        trial_number_offset += this_sess_n_trials
+        numbers_per_sess.append(trial_numbers)
+        sess_ids_per_sess.append(np.full_like(trial_numbers, this_sess_id))
         sbx_files_all.extend(sbx_files)
 
     trial_numbers_cat = np.concatenate(numbers_per_sess)
-    return sbx_files_all, trial_numbers_cat
+    sess_ids_cat = np.concatenate(sess_ids_per_sess)
+    return sbx_files_all, sess_ids_cat, trial_numbers_cat

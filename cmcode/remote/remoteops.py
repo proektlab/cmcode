@@ -1,4 +1,5 @@
 """Functions to do computations on remote machines/clusters"""
+import anyio
 import asyncio
 import asyncssh
 from contextlib import nullcontext
@@ -9,7 +10,8 @@ import shlex
 import socket
 import stat
 import time
-from typing import Iterable, Optional, Union, Any, Callable, Coroutine, Awaitable, TypeVar, ParamSpec
+from typing import Optional, Union, Any
+from collections.abc import Iterable, Callable, Coroutine, Awaitable
 
 import ipyparallel as ipp
 
@@ -19,9 +21,7 @@ from cmcode.remote.host_info import HostInfo, PartitionInfo, WorkerContext, get_
 
 # ---- asyncio helpers ---- #
 
-Res = TypeVar('Res')
-AsyncFnArgs = ParamSpec('AsyncFnArgs')
-def make_sync(wrapped_fn: Callable[AsyncFnArgs, Coroutine[Any, Any, Res]]) -> Callable[AsyncFnArgs, Res]:
+def make_sync[**AsyncFnArgs, Res](wrapped_fn: Callable[AsyncFnArgs, Coroutine[Any, Any, Res]]) -> Callable[AsyncFnArgs, Res]:
     """Decorator to make a synchronous version of any async function"""
     def sync_fn(*args: AsyncFnArgs.args, **kwargs: AsyncFnArgs.kwargs):
         cor = wrapped_fn(*args, **kwargs)
@@ -29,7 +29,7 @@ def make_sync(wrapped_fn: Callable[AsyncFnArgs, Coroutine[Any, Any, Res]]) -> Ca
     return sync_fn
 
 
-def finish_task(wrapped_fn: Callable[AsyncFnArgs, Coroutine[Any, Any, asyncio.Task[Res]]]) -> Callable[AsyncFnArgs, Res]:
+def finish_task[**AsyncFnArgs, Res](wrapped_fn: Callable[AsyncFnArgs, Coroutine[Any, Any, asyncio.Task[Res]]]) -> Callable[AsyncFnArgs, Res]:
     """Decorator to transform a start function that returns a task into a function that creates and then finishes the task"""
     async def wrapper(*args: AsyncFnArgs.args, **kwargs: AsyncFnArgs.kwargs) -> Res:
         proc_task = await wrapped_fn(*args, **kwargs)
@@ -125,7 +125,7 @@ async def monitor_process(proc: asyncssh.SSHClientProcess, conn: Optional[asyncs
     timeout: Wait up to this many seconds before raising a RuntimeError (default = no timeout)
     """
     try:           
-        with open(output_file, 'w') if output_file is not None else nullcontext() as f:
+        async with await anyio.open_file(output_file, 'w') if output_file is not None else nullcontext() as f:
             async def process_output() -> asyncssh.SSHCompletedProcess:
                 if (f is not None) or print_output:
                     async for line in proc.stdout:
@@ -304,10 +304,10 @@ async def start_network_cluster_async(host_specs: Iterable[str], max_threads_per
             user_grp_rw = stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IWGRP
             timeout_dur = 30
             timeout_time = time.time() + timeout_dur
-            while not os.path.exists(path) and time.time() < timeout_time:
+            while not await asyncio.to_thread(os.path.exists, path) and time.time() < timeout_time:
                 await asyncio.sleep(0.2)
 
-            if not os.path.exists(path):
+            if not await asyncio.to_thread(os.path.exists, path):
                 raise RuntimeError(f'ipyparallel {file_type} file not created in {timeout_dur}')
             os.chmod(path, user_grp_rw)
     
@@ -357,7 +357,7 @@ async def start_network_cluster_async(host_specs: Iterable[str], max_threads_per
             max_sessions_per_connection = 10  # SSH server default
             per_connection_wait_time = 0.1
 
-            async def launch_worker(conn: asyncssh.SSHClientConnection, output_file: Optional[str] = None):
+            async def launch_worker(conn: asyncssh.SSHClientConnection, output_file: Optional[str] = None, engine_launch_cmd=engine_launch_cmd, context=context):
                 """Start worker over SSH, being sure the process has started before disconnecting"""
                 proc = await launch_command_on_host(engine_launch_cmd, host_spec=context, nohup=True, wait_for_str='IPEngine',
                                                     use_srun=True, existing_connection=conn)
@@ -366,7 +366,7 @@ async def start_network_cluster_async(host_specs: Iterable[str], max_threads_per
                     await proc.redirect(stdout=output_file, stderr=asyncssh.STDOUT)
                     await asyncio.sleep(20)
 
-            async def launch_n_workers(n: int, start_time: float, first_worker_output_file: Optional[str] = None):
+            async def launch_n_workers(n: int, start_time: float, first_worker_output_file: Optional[str] = None, host_info=host_info):
                 """launch workers over SSH in a loop, but not too quickly"""
                 await asyncio.sleep(start_time - time.time())
                 async with asyncssh.connect(host_info.ssh_name, username=host_info.ssh_user if host_info.ssh_user is not None else ()) as conn:
@@ -384,7 +384,8 @@ async def start_network_cluster_async(host_specs: Iterable[str], max_threads_per
             output_files: list[Optional[str]] = [None] * len(workers_per_conn)
             if debug:
                 output_filename = context.get_full_name(separator='_') + '_ipengine.log'
-                output_files[0] = os.path.join(os.path.expanduser('~'), output_filename)
+                home_dir = await asyncio.to_thread(os.path.expanduser, '~')
+                output_files[0] = os.path.join(str(home_dir), output_filename)
                 logging.info('Saving output of first engine launch to ' + output_files[0])
 
             await asyncio.gather(*(launch_n_workers(n, t, first_worker_output_file=f) for n, t, f in zip(workers_per_conn, start_times, output_files)))
@@ -428,12 +429,12 @@ async def start_network_cluster_async(host_specs: Iterable[str], max_threads_per
         # start threads on each engine, if needed
         if n_thr > 1 and len(engine_ids) > 0:
             logging.info(f'\t\tStarting {n_thr_total} threads on {name}')
-            rc.become_dask(engine_ids, nthreads=n_thr)  # type: ignore
+            rc.become_dask(engine_ids, nthreads=n_thr)
         actual_threads += n_thr * len(engine_ids)
 
     logging.info(f'Finished initializing cluster with {actual_threads} total threads.')
     profile_dir = cluster_args.get('profile_dir')
-    return rc, cluster_id, actual_threads, profile_dir
+    return rc, cluster_id, actual_threads, str(profile_dir) if profile_dir else None
     
 start_network_cluster = make_sync(start_network_cluster_async)
 

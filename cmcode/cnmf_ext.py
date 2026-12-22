@@ -3,7 +3,6 @@ from collections.abc import Sequence
 from copy import copy
 from dataclasses import dataclass, asdict
 from functools import lru_cache
-from itertools import repeat
 import logging
 import math
 import os
@@ -24,7 +23,7 @@ from caiman.source_extraction.cnmf.params import CNMFParams
 from caiman.source_extraction.cnmf.utilities import detrend_df_f
 
 from cmcode import alignment, caiman_params as cmp
-from cmcode.cmcustom import compute_snr_gamma, get_ROIs_to_merge_w_dilation
+from cmcode.cmcustom import compute_snr_gamma
 from cmcode.util import paths, types
 
 @dataclass
@@ -41,7 +40,8 @@ class EstimatesExt(cnmf.Estimates):
     to satisfy static type checkers while keeping the base Estimates object available
     """
     __slots__ = ('estimates', 'accepted_list', 'rejected_list', 'structural_reg_res',
-                 'F_dff_denoised', 'snr_type', 'snr_gamma_vals', 'crossplane_merge_thr_used')
+                 'F_dff_denoised', 'snr_type', 'snr_gamma_vals', 'crossplane_merge_thr_used',
+                 'have_post_merged_within_planes', 'dilation_used', 'sigma_used')
 
     def __new__(cls, _: cnmf.Estimates):
         self = object.__new__(cls)  # don't actually create an estimates object under the hood
@@ -89,7 +89,7 @@ class EstimatesExt(cnmf.Estimates):
     @property
     def C(self) -> Optional[onp.Array2D[np.floating]]:
         """Just provide more precise type for estimates.C"""
-        return self.estimates.C  # type: ignore
+        return self.estimates.C
 
     @C.setter
     def C(self, val):
@@ -218,8 +218,11 @@ class EstimatesExt(cnmf.Estimates):
             self.populate_snr_gamma(params, recalc=True, dview=dview)
             self.filter_components(imgs, params, dview=dview)
     
-    def filter_components(self, imgs: np.ndarray, params: CNMFParams, new_dict={}, dview=None):
+    def filter_components(self, imgs: np.ndarray, params: CNMFParams, new_dict={}, dview=None, select_mode:str='All'):  # ruff: ignore[mutable-argument-default]
         """Overrides Estimates.filter_components to not recompute cnn_preds unless necessary"""
+        if select_mode != 'All':
+            raise ValueError('select_mode other than All is broken and not supported')
+
         curr_cnn_preds: Optional[np.ndarray] = self.cnn_preds  # type: ignore
         if curr_cnn_preds is None:
             # imitate estimates.filter_components by using an empty array
@@ -235,12 +238,12 @@ class EstimatesExt(cnmf.Estimates):
         if not faking_no_cnn:
             # either not using the CNN or using it differently than before
             # no disadvantage to using the original method, but restore cnn preds afterwards
-            self.estimates.filter_components(imgs, params, new_dict, dview)
+            self.estimates.filter_components(imgs, params, new_dict, dview, select_mode=select_mode)
             if not using_cnn:
                 self.cnn_preds = curr_cnn_preds
         else:        
             # keep our cnn_preds and then first run filter_components without cnn, then incorporate CNN info
-            self.estimates.filter_components(imgs, params, {**new_dict, 'use_cnn': False}, dview)
+            self.estimates.filter_components(imgs, params, {**new_dict, 'use_cnn': False}, dview, select_mode=select_mode)
             self.cnn_preds = curr_cnn_preds
             params.change_params({'quality': {'use_cnn': True}})
 
@@ -305,7 +308,7 @@ class EstimatesExt(cnmf.Estimates):
                     trial_out[:] = PchipInterpolator(xin, trial_in, axis=axis, extrapolate=True)(xout)
                 else:
                     trial_out[:] = interp1d(xin, trial_in, kind=method, axis=axis,
-                                            fill_value='extrapolate')(xout)  # type: ignore
+                                            fill_value='extrapolate')(xout)
             return var_out
 
         self.C = interpolate_each_trial(self.C, method=method)
@@ -324,9 +327,15 @@ class EstimatesExt(cnmf.Estimates):
 
 
     def manual_merge(
-        self, components: Sequence[onp.Array1D[np.integer]], params: CNMFParams, dff_params=cmp.DffParams(),
-        tot_corrs: Optional[onp.Array1D[np.floating]] = None):
-        """Merge a given list of components. Extend base Estimates.manual_merge for added fields."""
+        self, components: Sequence[onp.Array1D[np.integer]], params: CNMFParams, dff_params=cmp.DffParams()) -> np.ndarray:
+        """
+        Merge a given list of components. Extend base Estimates.manual_merge for added fields.
+        Returns:
+            index_map: np.ndarray
+                int vector of length equal to the original number of components, mapping
+                each index to the index of the component it was moved to or merged into,
+                or -1 if the component was removed due to being empty.
+        """
         if self.A is None:
             raise RuntimeError('CNMF not run')
             
@@ -369,6 +378,8 @@ class EstimatesExt(cnmf.Estimates):
         rej_new = index_map[self.rejected_list]
         self.rejected_list = np.setdiff1d(rej_new, new_comps.tolist() + [-1])
 
+        return index_map
+
 
     def calc_df_over_f(
         self, use_residuals=True, roi_subset: Optional[Sequence[int]] = None, dff_params=cmp.DffParams()) -> onp.Array2D[np.floating]:
@@ -396,7 +407,7 @@ class EstimatesExt(cnmf.Estimates):
 
         dff = detrend_df_f(
             A, self.b, C, self.f, YrA if use_residuals else None, flag_auto=dff_params.auto_pctile,
-            quantileMin=dff_params.baseline_pctile, frames_window=dff_params.baseline_window)  # type: ignore
+            quantileMin=dff_params.baseline_pctile, frames_window=dff_params.baseline_window)
         assert isinstance(dff, np.ndarray), 'detrend_df_f returned something unexpected'
         return dff
 
@@ -436,13 +447,13 @@ class CNMFExt(cnmf.CNMF):
 
                     setattr(self.estimates, name, val)
             if hasattr(self, 'estimates_ext'):
-                delattr(self, 'estimates_ext')
+                del self.estimates_ext
         else:
             super().__init__(*args, **kwargs)
             # make it so that 'estimates' gets the extended object, but allow using the base type when necessary
             # this finagling is mostly so that filter_components and related functions don't break
             self.estimates_base = self.estimates
-            self.estimates = EstimatesExt(self.estimates_base)
+            self.estimates: EstimatesExt = EstimatesExt(self.estimates_base)
     
     def _to_base_CNMF(self) -> cnmf.CNMF:
         """
@@ -452,7 +463,7 @@ class CNMFExt(cnmf.CNMF):
         cnmf_obj = copy(self)
         cnmf_obj.estimates = self.estimates_base
         del cnmf_obj.estimates_base
-        return cnmf_obj
+        return super(type(self), cnmf_obj)  # type: ignore
     
     @classmethod
     def create_fit(cls, images, indices=(slice(None), slice(None)), **construct_args) -> 'CNMFExt':
@@ -472,7 +483,7 @@ class CNMFExt(cnmf.CNMF):
         If safe is true (default) and the file already exists, saves to temp file first and then moves.
         """
         if '.hdf5' not in filename:
-            raise Exception('File extension not supported for cnmf.save')
+            raise ValueError('File extension not supported for cnmf.save')
 
         obj_dict = self.__dict__.copy()
         obj_dict['estimates'] = obj_dict['estimates_base']
@@ -493,8 +504,9 @@ class CNMFExt(cnmf.CNMF):
         if safe and os.path.exists(filename):
             # save to temp file and then move
             save_dir, file_tail = os.path.split(filename)
-            with NamedTemporaryFile(dir=save_dir, delete=False) as tempf:
-                try:
+            tempf = None
+            try:
+                with NamedTemporaryFile(dir=save_dir, delete=False) as tempf:
                     cnmf.save_dict_to_hdf5(obj_dict, tempf)  # type: ignore
                     try:
                         if sys.platform == 'win32':
@@ -507,8 +519,12 @@ class CNMFExt(cnmf.CNMF):
                         os.remove(file_to_remove)
                     except FileNotFoundError:
                         pass
-                    os.rename(tempf.name, filename)  # should work b/c on same filesystem
-                except Exception as e:
+
+                os.rename(tempf.name, filename)  # should work b/c on same filesystem
+            except Exception as e:
+                if tempf is None:
+                    raise
+                else:
                     raise RuntimeError('Saving failed; may exist as temp file at ' + tempf.name) from e
         else:
             cnmf.save_dict_to_hdf5(obj_dict, filename)
@@ -517,11 +533,14 @@ class CNMFExt(cnmf.CNMF):
 def load_CNMFExt(filename: Union[Path, str], dview=None, quiet=True) -> CNMFExt:
     logger = logging.getLogger('caiman')
     old_level = logger.level
-    if quiet:
-        logger.setLevel(max(old_level, logging.WARNING))
-    cnmf_obj_ext = _load_CNMFExt(str(filename))
-    if quiet:
-        logger.setLevel(old_level)
+    
+    try:
+        if quiet:
+            logger.setLevel(max(old_level, logging.WARNING))
+        cnmf_obj_ext = _load_CNMFExt(str(filename))
+    finally:
+        if quiet:
+            logger.setLevel(old_level)
 
     if dview is not None:
         cnmf_obj_ext.dview = dview
@@ -536,14 +555,14 @@ def _load_CNMFExt(filename: str) -> CNMFExt:
     cnmf_obj_ext = CNMFExt(copy_from=cnmf_obj)
 
     # to account for not setting crossplane_merge_thr_used previously, set it here if needed
-    if hasattr(cnmf_obj, 'estimates_ext') and 'crossplane_merge_thr_used' not in getattr(cnmf_obj, 'estimates_ext'):
+    if hasattr(cnmf_obj, 'estimates_ext') and 'crossplane_merge_thr_used' not in cnmf_obj.estimates_ext:
         params_path = paths.params_file_for_result(filename)
         try:
             saved_params = cmp.UpToEvalParamStruct.read_from_file(params_path)
         except FileNotFoundError:
             pass
         else:
-            cnmf_obj_ext.estimates.crossplane_merge_thr_used = saved_params.cnmf_extra.crossplane_merge_thr
+            cnmf_obj_ext.estimates.crossplane_merge_thr_used = saved_params.cnmf_post.crossplane_merge_thr
 
     return cnmf_obj_ext
 

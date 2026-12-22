@@ -1,4 +1,5 @@
-from collections.abc import Mapping, Sequence, Iterable
+from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, asdict, InitVar
 from datetime import date
@@ -8,11 +9,10 @@ import logging
 import math
 import os
 import pickle
-from typing import Optional, Literal, Union, cast, Protocol, Any
-from typing_extensions import Self
+from typing import Optional, Literal, Union, cast, Any, TypedDict, Self
 
 import caiman as cm
-from caiman.base.rois import com, distance_masks, find_matches
+from caiman.base.rois import com, find_matches
 from caiman.motion_correction import (
     MotionCorrect, register_translation_3d, tile_and_correct, get_patch_centers, interpolate_shifts)
 from caiman.paths import fn_relocated
@@ -31,8 +31,8 @@ from cmcode import caiman_analysis as cma, caiman_params as cmp
 from cmcode.cmcustom import compute_matching_performance, my_com, distance_masks_per_plane
 from cmcode.util import footprints as footprint_utils
 from cmcode.util.cluster import DViewType
-from cmcode.util.sbx_data import average_raw_frames, find_sess_sbx_files, get_trial_numbers_from_files
-from cmcode.util.image import (BorderSpec, remap_points, remap_points_from_df,
+from cmcode.util.sbx_data import average_raw_frames, find_sess_sbx_files
+from cmcode.util.image import (BorderSpec, remap_points_from_df,
                                remap_image, shift_image, calc_weighted_median)
 from cmcode.util.naming import make_sess_name, make_sess_names, split_sess_names, format_sess_name
 from cmcode.util.paths import (get_root_data_dir, get_processed_dir, make_timestamped_filename,
@@ -74,11 +74,11 @@ def is_bidi(sbx_filename: Optional[str] = None, info: Optional[dict] = None) -> 
 def get_stack_file(mouse_id: Union[int, str], sess_id: int, run_id: Optional[int] = None, stack_rec_type: str = 'dlx_calibration') -> str:
     """Find sbx file with stack (defaulting to last run/trial)"""
     if run_id is not None:
-        found_files, _ = find_sess_sbx_files(
-            mouse_id=mouse_id, sess_id=sess_id, trials_to_include=[run_id], rec_type=stack_rec_type, remove_ext=True)
+        found_files = find_sess_sbx_files(
+            mouse_id=mouse_id, sess_id=sess_id, trials_to_include=[run_id], rec_type=stack_rec_type, remove_ext=True)[0]
     else:
         # find all files and take the one with highest trial number
-        all_files, trial_numbers = find_sess_sbx_files(mouse_id=mouse_id, sess_id=sess_id, rec_type=stack_rec_type, remove_ext=True)
+        all_files, _, trial_numbers = find_sess_sbx_files(mouse_id=mouse_id, sess_id=sess_id, rec_type=stack_rec_type, remove_ext=True)
         all_files_sorted = [f for _, f in sorted(zip(trial_numbers, all_files))]
         found_files = all_files_sorted[-1:]
     
@@ -232,7 +232,7 @@ def load_n_zstacks(stack_files: Sequence[str], planes: Union[int, Sequence[int]]
 
     if not average:
         # shift time dimension back to front
-        zstacks = [zstack.transpose(-1, *range(0, zstack.ndim-1)) for zstack in zstacks]
+        zstacks = [zstack.transpose(-1, *range(zstack.ndim-1)) for zstack in zstacks]
     
     if center_and_norm:
         zstacks = [zstack - np.min(zstack) for zstack in zstacks]
@@ -257,7 +257,7 @@ def fix_offset(offset: ScaledDataFrame, skip_odd_y: bool, accounted_for_z_offset
         if z_unit is None:
             raise RuntimeError('Z has heterogneous units - cannot correct')
 
-        offset.z = (z_orig.to_um() - accounted_for_z_offset).to_unit(z_unit) # type: ignore
+        offset.z = (z_orig.to_um() - accounted_for_z_offset).to_unit(z_unit)
 
     if skip_odd_y:
         # in original movie pixel density is 2x along y axis
@@ -265,9 +265,8 @@ def fix_offset(offset: ScaledDataFrame, skip_odd_y: bool, accounted_for_z_offset
         if (umpp_orig := y_orig.um_per_pixel) is None or y_orig.unit is None:
             raise RuntimeError('Cannot correct y pixel size - no pixel size provided')
 
-        y_um = y_orig.to_um()
-        y_um.um_per_pixel = umpp_orig / 2
-        offset.y = y_um.to_unit(y_orig.unit) # type: ignore
+        y_um = y_orig.to_um().to_um_per_pixel(umpp_orig / 2)
+        offset.y = y_um.to_unit(y_orig.unit)
     return offset
 
 
@@ -361,7 +360,7 @@ def align_sessions_from_stacks(mouse_id: int, sess_base: int, sess_align: int, s
         for plane_base, plane_align in planes:
             if plane_base >= shape_base.n_planes:
                 raise RuntimeError(f'Plane {plane_base} does not exist in base stack with {shape_base.n_planes} planes')
-            if plane_align >= shape_base.n_planes:
+            if plane_align >= shape_align.n_planes:
                 raise RuntimeError(f'Plane {plane_align} does not exist in stack to align with {shape_align.n_planes} planes')
 
     # Step 3: load and separate z-stacks
@@ -390,17 +389,15 @@ def align_sessions_from_stacks(mouse_id: int, sess_base: int, sess_align: int, s
     return offset_df
 
 
-def get_offset_of_stack_from_ref(mouse_id: Union[int, str], ref_sess: int, stack_sess: int,
-                                 ref_trial=0, stack_trial: Optional[int] = None, ref_rec_type='learning_ppc_dlx',
-                                 stack_rec_type='dlx_calibration', top_n_planes: Optional[int] = None,
-                                 knobby_frames_to_discard=2,  plot=False, xy_offset: Optional[ScaledDataFrame] = None,
-                                 bad_fit_behavior: Literal['warning', 'error'] = 'warning', allow_stack_as_backup=True,
-                                 max_shift=100  # in pixels
-                                 ) -> ScaledDataFrame:
+def get_offset_of_stack_from_ref(
+    mouse_id: Union[int, str], ref_sess: int, stack_sess: int, ref_trial=0, stack_trial: Optional[int] = None,
+    ref_rec_type='learning_ppc_dlx', stack_rec_type='dlx_calibration', top_n_planes: Optional[int] = None,
+    knobby_frames_to_discard=2,  plot=False, bad_fit_behavior: Literal['warning', 'error'] = 'warning',
+    allow_stack_as_backup=True, max_shift=100  # in pixels
+    ) -> ScaledDataFrame:
     """
     Estimate X/Y/Z offset in um of the center of a Dlx stack recording from a reference Dlx recording
     (i.e., returns the inverse of the MATLAB function align_stack_to_ref, also not adjusted for Knobby 90deg rotation).
-    If xy_offset is provided, the X/Y estimation step is skipped and these offsets are returned back.
     If bad_fit_behavior is 'error', raises a BadFitError instead of warning and returning the best guess when goodness of fit is bad.
     """
     # Load the data
@@ -408,8 +405,8 @@ def get_offset_of_stack_from_ref(mouse_id: Union[int, str], ref_sess: int, stack
     info_stack = sbx_utils.loadmat_sbx(stack_file)
 
     # get Y x X x planes reference
-    ref_files, _ = find_sess_sbx_files(
-        mouse_id=mouse_id, sess_id=ref_sess, trials_to_include=[ref_trial], rec_type=ref_rec_type, remove_ext=True)
+    ref_files = find_sess_sbx_files(
+        mouse_id=mouse_id, sess_id=ref_sess, trials_to_include=[ref_trial], rec_type=ref_rec_type, remove_ext=True)[0]
 
     if len(ref_files) == 1:
         ref_file = ref_files[0]
@@ -453,37 +450,31 @@ def get_offset_of_stack_from_ref(mouse_id: Union[int, str], ref_sess: int, stack
         # use biased std for correlation so we can just take mean later rather than dividing by N-1
         return img_centered / np.std(img_centered, axis=(0, 1), keepdims=True)
 
-    # Step 1: X/Y offset estimation, if not provided
+    # Step 1: X/Y offset estimation
     max_shift_y = max_shift // 2 if skip_odd else max_shift
-    if xy_offset is None:
-        # cross-correlate top planes of stack and reference
-        ref_topplane = norm2d(ref[:, :, [0]])  # keep 3D
-        stack_topplane = norm2d(stack[:, :, 0])
-        xcorr = signal.correlate(ref_topplane, stack_topplane)
-        # normalize by # of points included
-        n_pts = signal.correlate(np.ones(ref_topplane.shape), np.ones(ref_topplane.shape))
-        xcorr /= n_pts
-        # because the index in Z is how much the stack should be *shifted* to get this result,
-        # e.g. the first page is the result for correlating after shifting up maximally,
-        # i.e. with the bottom plane, so the result must be flipped in Z.
-        xcorr = xcorr[:, :, ::-1]
+    # cross-correlate top planes of stack and reference
+    ref_topplane = norm2d(ref[:, :, [0]])  # keep 3D
+    stack_topplane = norm2d(stack[:, :, 0])
+    xcorr = signal.correlate(ref_topplane, stack_topplane)
+    # normalize by # of points included
+    n_pts = signal.correlate(np.ones(ref_topplane.shape), np.ones(ref_topplane.shape))
+    xcorr /= n_pts
+    # because the index in Z is how much the stack should be *shifted* to get this result,
+    # e.g. the first page is the result for correlating after shifting up maximally,
+    # i.e. with the bottom plane, so the result must be flipped in Z.
+    xcorr = xcorr[:, :, ::-1]
 
-        # enforce max_shift
-        y_shifts = signal.correlation_lags(ref_topplane.shape[0], stack_topplane.shape[0])
-        x_shifts = signal.correlation_lags(ref_topplane.shape[1], stack_topplane.shape[1])
-        xcorr[np.abs(y_shifts) > max_shift_y, :, :] = -np.inf
-        xcorr[:, np.abs(x_shifts) > max_shift, :] = -np.inf
+    # enforce max_shift
+    y_shifts = signal.correlation_lags(ref_topplane.shape[0], stack_topplane.shape[0])
+    x_shifts = signal.correlation_lags(ref_topplane.shape[1], stack_topplane.shape[1])
+    xcorr[np.abs(y_shifts) > max_shift_y, :, :] = -np.inf
+    xcorr[:, np.abs(x_shifts) > max_shift, :] = -np.inf
 
-        # get indices of peak correlation
-        max_y, max_x, max_z = np.unravel_index(np.argmax(xcorr), xcorr.shape)
-        y_shift = y_shifts[max_y]
-        x_shift = x_shifts[max_x]
-        xcorr_best = xcorr[np.ix_(np.abs(y_shifts) <= max_shift_y, np.abs(x_shifts) <= max_shift, [max_z])]
-    else:
-        xy_offset_pix = xy_offset.to_pixels()
-        x_shift = round(xy_offset_pix.at[0, 'x'])  # type: ignore
-        y_shift = round(xy_offset_pix.at[0, 'y'])  # type: ignore
-        xcorr_best = None
+    # get indices of peak correlation
+    max_y, max_x, max_z = np.unravel_index(np.argmax(xcorr), xcorr.shape)
+    y_shift = y_shifts[max_y]
+    x_shift = x_shifts[max_x]
+    xcorr_best = xcorr[np.ix_(np.abs(y_shifts) <= max_shift_y, np.abs(x_shifts) <= max_shift, [max_z])]
     
     # shift matrices 
     if x_shift >= 0:
@@ -606,6 +597,8 @@ def get_daily_offsets_robust(mouse_id: Union[int, str], sess_ids: Union[Sequence
      - The previous sessions' ref-to-stack offsets and the previously computed first-ref-to-other-ref offsets
        are used to obtain N first-ref-to-this-ref offset estimates.
      - This session's offset from the first is taken as the median of these estimates, and the cycle continues.
+
+    Note: after a bug fix in the "direct" method, both methods should give comparable results.
     
     Using verbose=True is encouraged; this prints all N estimates for each session and the median, so that
     you can check that it is a reasonable median and increase n_prev_to_match (or otherwise correct) as necessary.
@@ -647,7 +640,7 @@ def get_daily_offsets_robust(mouse_id: Union[int, str], sess_ids: Union[Sequence
             key_sess_date = key_session
             key_session = None
             for sess, rec_date in sess_dates.items():
-                if rec_date == key_session:
+                if rec_date == key_sess_date:
                     key_session = sess
             if key_session is None:
                 raise RuntimeError(f'None of the requested sessions match key session date {key_sess_date}')
@@ -730,7 +723,7 @@ def get_daily_offsets_robust(mouse_id: Union[int, str], sess_ids: Union[Sequence
             # match to key session
             ref_to_stackkey = get_offset_of_stack_from_ref(mouse_id, ref_sess=sess, stack_sess=key_session)
             refkey_to_ref = ref_to_stack_offset.loc[key_sess_date, :] - ref_to_stackkey.loc[0]  # this ref from key ref
-            refkey_to_ref_offset.loc[key_sess_date, :] = refkey_to_ref
+            refkey_to_ref_offset.loc[rec_date, :] = refkey_to_ref
             if plot:
                 all_refkey_to_ref.append({
                     'date': rec_date, 'aligned_to': key_sess_date,
@@ -767,12 +760,13 @@ def save_daily_offsets(mouse_id: Union[int, str], offsets: pd.DataFrame,
                        filename_fmt='{}_daily_offsets.csv', allow_overwrite=False):
     """
     Saves session offsets (e.g., those returned from get_daily_offsets_robust)
-    to a csv file under 2p_data/session_alignment, where they fan be further edited by hand if necessary.
+    to a csv file under <root data dir>/daily_offsets, where they fan be further edited by hand if necessary.
     filename_fmt is a format string for the filename under daily_offsets
         that takes mouse_id as the first argument.
     """
-    multisession_dir = get_root_data_dir() / 'daily_offsets' 
-    csv_file = multisession_dir / filename_fmt.format(mouse_id)
+    offsets_dir = get_root_data_dir() / 'daily_offsets'
+    offsets_dir.mkdir(exist_ok=True)
+    csv_file = offsets_dir / filename_fmt.format(mouse_id)
     mode = 'w' if allow_overwrite else 'x'
     offsets.to_csv(csv_file, mode=mode)
 
@@ -784,33 +778,30 @@ def load_daily_offsets(mouse_id: Union[int, str], filename_fmt='{}_daily_offsets
     filename_fmt is a format string for the filename under daily_offsets
         that takes mouse_id as the first argument.
     """
-    multisession_dir = get_root_data_dir() / 'daily_offsets' 
-    csv_file = multisession_dir / filename_fmt.format(mouse_id)
+    offsets_dir = get_root_data_dir() / 'daily_offsets' 
+    csv_file = offsets_dir / filename_fmt.format(mouse_id)
     offset_df = pd.read_csv(csv_file, index_col=0, parse_dates=True, comment='#', usecols=lambda c: c != 'end')
     return offset_df
 
 
 def load_offsets_for_sessions(
         mouse_id: Union[int, str], sess_ids: Sequence[Union[str, int]], rec_type='learning_ppc',
-        tags: Union[None, Sequence[Optional[str]]] = None, filename_fmt='{}_daily_offsets.csv', zero_first=True) -> ScaledDataFrame:
+        tags: Union[Sequence[Optional[str]], None] = None, filename_fmt='{}_daily_offsets.csv', zero_first=True) -> ScaledDataFrame:
     """
     Load um offsets from a file, select entries corresponding to the given sessions of the given rec_type, and
     convert to a ScaledDataFrame that has the pixel size. Each recording must have the same X/Y pixel size.
+    Returned DataFrame has the session names as indices and is in the same order as the sess_ids/[tags].
     """
     sess_names = make_sess_names(sess_ids, tags)
-    sess_ids, tags = split_sess_names(sess_names)
 
-    # make sess_ids unique, since there's actually only one value per session
-    sess_ids_uniq, sid_inds = np.unique(sess_ids, return_index=True)
-    tags = [tags[i] for i in sid_inds]
-
+    # load offsets file here to fail early
     offsets_um_df = load_daily_offsets(mouse_id, filename_fmt)
 
     # load each SessionAnalysis to figure out how to index the offsets and convert from um to pixels
     rec_dates: list[date] = []
     um_per_pixel = None
-    for sess_id, tag in zip(sess_ids_uniq, tags):
-        sessinfo = cma.load_latest(mouse_id, sess_id, rec_type=rec_type, tag=tag, quiet=True)
+    for sess_name in sess_names:
+        sessinfo = cma.load_latest(mouse_id, sess_name, rec_type=rec_type, quiet=True)
         this_um_per_pixel = {
             'x': sessinfo.metadata['um_per_pixel_x'],
             'y': sessinfo.metadata['um_per_pixel_y'],
@@ -818,18 +809,18 @@ def load_offsets_for_sessions(
         if um_per_pixel is None:
             um_per_pixel = this_um_per_pixel
         elif um_per_pixel != this_um_per_pixel:
-            raise RuntimeError(f'Pixel resolution mismatch between first session and session {sess_id}')
+            raise RuntimeError(f'Pixel resolution mismatch between first session and session {sess_name}')
         
         rec_date = sessinfo.scan_day
         if rec_date is None:
-            raise RuntimeError(f'Could not determine scan day for session {sess_id}')
+            raise RuntimeError(f'Could not determine scan day for session {sess_name}')
         rec_dates.append(rec_date)
     
-    daily_offsets_um = make_um_df(offsets_um_df.loc[rec_dates, :].astype(float), pixel_size=um_per_pixel, index=sess_ids_uniq)
+    daily_offsets_um = make_um_df(offsets_um_df.loc[rec_dates, :].astype(float), pixel_size=um_per_pixel, index=sess_names)
     
     if zero_first:
-        # ensure it is relative to the first session
-        daily_offsets_um -= daily_offsets_um.iloc[0]
+        # ensure it is relative to the first requested session
+        daily_offsets_um -= daily_offsets_um.iloc[0, :]
 
     return daily_offsets_um
 
@@ -844,10 +835,21 @@ def load_offsets_for_sessions(
 # - register_ROIs_multisession: like register_ROIs_multiple but loading from SessionAnalysis objects
 
 
+class AlignOptions(TypedDict, total=False):
+    """Arguments to tile_and_correct (not comprehensive)"""
+    strides: tuple[int, ...]
+    overlaps: tuple[int, ...]
+    max_shifts: tuple[int, ...]
+    shifts_opencv: bool
+    upsample_factor_grid: int
+    shifts_interpolate: bool
+    max_deviation_rigid: int
+
+
 def align_templates(
     template1: Union[onp.Array2D, Mapping[float, onp.Array2D]], 
     template2: Union[onp.Array2D, Mapping[float, onp.Array2D]], use_opt_flow=False,
-    align_options: Optional[dict] = None, n_planes=1, border: Union[int, BorderSpec, Sequence[BorderSpec]] = 0,
+    align_options: Optional[AlignOptions] = None, n_planes=1, border: Union[int, BorderSpec, Sequence[BorderSpec]] = 0,
     template2_shift_guess: tuple[Union[float, onp.Array1D[np.floating]], Union[float, onp.Array1D[np.floating]]] = (0., 0.)
     ) -> tuple[np.ndarray, np.ndarray]:
     """
@@ -875,12 +877,12 @@ def align_templates(
 
         if isinstance(template1, Mapping):
             logging.debug('Interpolating planes from session 1 to create mapping for session 2')
-            zs1 = sorted(list(template1.keys()))
+            zs1 = sorted(template1.keys())
             zs_ext = [zs1[0] - 1] + zs1 + [zs1[-1] + 1]  # extend so that we don't extrapolate
             planes1_in = np.stack([template1[z] for z in [zs1[0]] + zs1 + [zs1[-1]]])
             plane_interpolator = interpolate.make_interp_spline(zs_ext, planes1_in, k=1)
 
-            planes1 = [plane_interpolator(z) for z in template2.keys()]
+            planes1 = [plane_interpolator(z) for z in template2]
         
         else:
             dims = (plane_dims[0], plane_dims[1] * n_planes)
@@ -922,7 +924,8 @@ def align_templates(
     if len(guesses_x) != n_planes or len(guesses_y) != n_planes:
         raise ValueError('If provided as arrays, template2_shift_guess in x and y have length matching the # of planes')
 
-    for k_plane, (plane1, plane2, plane_border, plane_guess_y, plane_guess_x) in enumerate(zip(planes1, planes2, border, guesses_y, guesses_x)):
+    for k_plane, (plane1, plane2, plane_border, plane_guess_y, plane_guess_x) in enumerate(
+        zip(planes1, planes2, border, guesses_y, guesses_x, strict=True)):
         plane_dims = plane1.shape
         plane_inds = tuple(np.arange(0., dim).astype(np.float32) for dim in plane_dims)
 
@@ -959,7 +962,7 @@ def align_templates(
             shifts_x_full = np.pad(shifts_x_center, plane_border.pad_widths(), 'edge')
             shifts_y_full = np.pad(shifts_y_center, plane_border.pad_widths(), 'edge')
         else:
-            align_defaults = {
+            align_defaults: AlignOptions = {
                 "strides": (16, 16),
                 "overlaps": (16, 16),
                 "max_shifts": (10, 10),
@@ -1017,10 +1020,37 @@ def align_templates(
     return x_remap, y_remap
 
 
+def _get_common_border(
+    template1: onp.Array2D | Mapping[float, onp.Array2D], template2: onp.Array2D | Mapping[float, onp.Array2D],
+    border1: Sequence[BorderSpec] | BorderSpec | int, border2: Sequence[BorderSpec] | BorderSpec | int
+    ) -> Sequence[BorderSpec] | BorderSpec:
+    """
+    Get the border(s) to use (possbily separate borders for each plane) when aligning template2 to template1"""
+    if isinstance(template1, Mapping) and isinstance(template2, Mapping) and isinstance(border1, Sequence):
+        # if both templates are mappings, interpolation will be used on template 1; 
+        #   replace template 1 borders with scalar maximum
+        border1 = BorderSpec.max(*border1)
+    
+    # now, if either border is a sequence, broadcast and take max
+    if isinstance(border1, Sequence):
+        if isinstance(border2, Sequence):
+            if len(border1) != len(border2):
+                raise ValueError(
+                    f'Borders given for different # of planes ({len(border1)} vs. {len(border2)})')
+            return [BorderSpec.max(b1, b2) for b1, b2 in zip(border1, border2)]
+        else:
+            return [BorderSpec.max(b1, border2) for b1 in border1]
+    elif isinstance(border2, Sequence):
+        return [BorderSpec.max(border1, b2) for b2 in border2]
+    else:
+        # if both are scalars, *keep* as scalar so it scales to the inferred # of planes
+        return BorderSpec.max(border1, border2)
+
+
 def align_templates_multiple(
         templates: Union[Sequence[onp.Array2D], Sequence[Mapping[float, onp.Array2D]]],
         borders: Optional[Sequence[Union[Sequence[BorderSpec], BorderSpec, int]]] = None,
-        use_opt_flow=False, align_options: Optional[dict] = None, n_planes=1,
+        use_opt_flow=False, align_options: Optional[AlignOptions] = None, n_planes=1,
         yx_position_guesses: Union[onp.ToArray2D, None] = None) -> list[tuple[onp.Array2D, onp.Array2D]]:
     """
     Align a series of templates in an iterative fashion (1 to 2, 2 to 3, ..., n-1 to n).
@@ -1047,9 +1077,7 @@ def align_templates_multiple(
 
     # always warp the first session, so it should be 'template2'
     for (template2, border2, pos2), (template1, border1, pos1) in pairwise(zip(templates, borders, yx_pos)):
-        borders1 = border1 if isinstance(border1, Sequence) else [border1] * n_planes
-        borders2 = border2 if isinstance(border2, Sequence) else [border2] * n_planes
-        border = [BorderSpec.max(b1, b2) for b1, b2 in zip(borders1, borders2)]
+        border = _get_common_border(template1, template2, border1, border2)
 
         # the guess is how to shift template 2, so we want to subtract its current position and add the position of template 1
         template2_shift_guess = (pos1[0] - pos2[0], pos1[1] - pos2[1])
@@ -1062,7 +1090,7 @@ def align_templates_multiple(
 def align_templates_allpairs(
     templates: Union[Sequence[onp.Array2D], Sequence[Mapping[float, onp.Array2D]]], 
     borders: Optional[Sequence[Union[Sequence[BorderSpec], BorderSpec, int]]] = None,
-    use_opt_flow=False, align_options: Optional[dict] = None, n_planes=1,
+    use_opt_flow=False, align_options: Optional[AlignOptions] = None, n_planes=1,
     yx_position_guesses: Union[onp.ToArray2D, None] = None,
     precomputed_remaps: Optional[Array5D[np.floating]] = None, precomputed_mask: Sequence[bool] = ()
     ) -> Array5D[np.floating]:
@@ -1132,16 +1160,16 @@ def align_templates_allpairs(
 
                 remaps[i_from, to_ind] = precomputed_remaps[i_precomputed, j_precomputed]
             else:
+                template1 = templates[j_to]
                 border1 = borders[j_to]
-                borders1 = border1 if isinstance(border1, Sequence) else [border1] * n_planes
-                borders2 = border2 if isinstance(border2, Sequence) else [border2] * n_planes
-                border = [BorderSpec.max(b1, b2) for b1, b2 in zip(borders1, borders2)]
+
+                # compute max borders between sessions 1 and 2, potentially for each plane
+                border = _get_common_border(template1, template2, border1, border2)
 
                 # the guess is how to shift template 2, so we want to subtract its current position and add the position of template 1
                 pos1 = yx_pos[j_to]
                 template2_shift_guess = (pos1[0] - pos2[0], pos1[1] - pos2[1])
 
-                template1 = templates[j_to]
                 logging.debug(f'Computing a map from {i_from} to {j_to}')
                 this_remap = align_templates(
                     template1, template2, use_opt_flow=use_opt_flow, align_options=align_options,
@@ -1237,7 +1265,7 @@ def load_remaps_allpairs(mapping_path: str, sess_names: Sequence[str]) -> tuple[
 
 def compute_flat_remaps_for_sessions(
         mouse_id: Union[int, str], sess_ids: Sequence[Union[int, str]], rec_type='learning_ppc',
-        tags: Union[None, Sequence[Optional[str]]] = None, rigid_offsets: Optional[ScaledDataFrame] = None,
+        tags: Union[Sequence[Optional[str]], None] = None, rigid_offsets: Optional[ScaledDataFrame] = None,
         max_initial_shift=50, max_additional_shift=10, max_deviation_rigid=6, projection_params: Optional[Union[str, dict]] = None,
         precomputed_remaps: Optional[Array5D[np.floating]] = None, precomputed_mask: Sequence[bool] = (),
         after_realigning_planes=True) -> Array5D[np.floating]:
@@ -1245,14 +1273,16 @@ def compute_flat_remaps_for_sessions(
     Compute all the flat (non-planewise) remaps between pairs of given sessions,
     combining with any precomputed remaps that are provided.
     """
+    sess_names = make_sess_names(sess_ids, tags)
+
     logging.info('Loading z-stack for each session')
     templates, borders = get_zmax_templates_and_borders_multisession(
-        mouse_id, sess_ids, rec_type=rec_type, tags=tags, include_dead_pixel_border=True, projection_params=projection_params,
+        mouse_id, sess_names, rec_type=rec_type, include_dead_pixel_border=True, projection_params=projection_params,
         after_realigning_planes=after_realigning_planes)
 
     if rigid_offsets is not None:
         logging.info('Using saved rigid X/Y offsets')
-        yx_pos_df = rigid_offsets.loc[list(sess_ids), :]
+        yx_pos_df = rigid_offsets.loc[sess_names, :]
     else:
         logging.info('Estimating rigid X/Y offsets')
         yx_pos_df = guess_yx_positions_multiple(templates, borders=borders, max_shift=max_initial_shift)
@@ -1261,8 +1291,10 @@ def compute_flat_remaps_for_sessions(
 
     # compute every pair
     logging.info('Estimating nonrigid X/Y mappings')
-    align_options = {'max_shifts': (max_additional_shift, max_additional_shift),
-                     'max_deviation_rigid': max_deviation_rigid}
+    align_options = AlignOptions(
+        max_shifts=(max_additional_shift, max_additional_shift),
+        max_deviation_rigid=max_deviation_rigid)
+
     return align_templates_allpairs(
         templates, borders, align_options=align_options, yx_position_guesses=yx_position_guesses,
         precomputed_remaps=precomputed_remaps, precomputed_mask=precomputed_mask)
@@ -1270,7 +1302,7 @@ def compute_flat_remaps_for_sessions(
 
 def compute_planewise_remaps_for_sessions(
         mouse_id: Union[int, str], sess_ids: Sequence[Union[int, str]], rec_type='learning_ppc',
-        tags: Union[None, Sequence[Optional[str]]] = None, rigid_offsets: Optional[ScaledDataFrame] = None,
+        tags: Union[Sequence[Optional[str]], None] = None, rigid_offsets: Optional[ScaledDataFrame] = None,
         max_initial_shift=50, max_additional_shift=10, max_deviation_rigid=6, projection_params: Optional[Union[str, dict]] = None,
         precomputed_remaps: Optional[Array5D[np.floating]] = None, precomputed_mask: Sequence[bool] = (),
         use_rigid_offsets_for_yx_guess=False, use_maxproj_for_yx_guess=False,
@@ -1279,20 +1311,22 @@ def compute_planewise_remaps_for_sessions(
     Compute all the planewise remaps between pairs of given sessions, combining with any precomputed
     remaps that are provided. If rigid_offsets is not given, assumes all sessions are aligned in Z.
     """
+    sess_names = make_sess_names(sess_ids, tags)
+
     if rigid_offsets is None or 'z' not in rigid_offsets:
         logging.warning('Z offsets not provided - assuming sessions are aligned in Z')
         z_positions = np.zeros(len(sess_ids))
     else:
-        z_positions = rigid_offsets.to_um().loc[list(sess_ids), 'z'].to_numpy()
+        z_positions = rigid_offsets.to_um().loc[sess_names, 'z'].to_numpy()
 
     # load mapping from Z position in um to plane projection for each session
     templates, borders = get_z_mapping_templates_and_borders_multisession(
-        mouse_id, sess_ids, z_positions, rec_type=rec_type, tags=tags, projection_params=projection_params,
+        mouse_id, sess_names, z_positions, rec_type=rec_type, projection_params=projection_params,
         include_dead_pixel_border=True, after_realigning_planes=after_realigning_planes)
     
     if rigid_offsets is not None and use_rigid_offsets_for_yx_guess:
         logging.info('Using saved rigid X/Y offsets')
-        yx_pos_df = rigid_offsets.loc[list(sess_ids), :]
+        yx_pos_df = rigid_offsets.loc[sess_names, :]
         yx_position_guesses = yx_pos_df.loc[:, ['y', 'x']].to_pixels().to_numpy()
     else:
         logging.info('Estimating rigid X/Y offsets')
@@ -1313,8 +1347,10 @@ def compute_planewise_remaps_for_sessions(
 
     # compute every pair
     logging.info('Estimating nonrigid X/Y mappings (planewise)')
-    align_options = {'max_shifts': (max_additional_shift, max_additional_shift),
-                     'max_deviation_rigid': max_deviation_rigid}
+    align_options = AlignOptions(
+        max_shifts=(max_additional_shift, max_additional_shift),
+        max_deviation_rigid=max_deviation_rigid)
+
     return align_templates_allpairs(
         templates, borders, align_options=align_options, yx_position_guesses=yx_position_guesses,
         precomputed_remaps=precomputed_remaps, precomputed_mask=precomputed_mask)
@@ -1322,10 +1358,10 @@ def compute_planewise_remaps_for_sessions(
 
 def load_or_compute_remaps_for_sessions(
         mouse_id: Union[int, str], sess_ids: Sequence[Union[int, str]], rec_type='learning_ppc',
-        tags: Union[None, Sequence[Optional[str]]] = None, grouptag: Optional[str] = None,
+        tags: Union[Sequence[Optional[str]], None] = None, grouptag: Optional[str] = None,
         uuids: Optional[Sequence[Optional[str]]] = None, use_saved_mappings: Optional[bool] = None,
         # the remaining options are only relevant if computing mappings
-        save_mappings_with_grouptag: Optional[bool] = None, rigid_offsets: Optional[ScaledDataFrame] = None,
+        save_mappings_with_grouptag=False, rigid_offsets: Optional[ScaledDataFrame] = None,
         use_rigid_offsets_for_yx_guess=False, max_initial_shift=50, max_additional_shift=10, max_deviation_rigid=6,
         projection_params: Optional[Union[str, dict]] = None, planewise=True, after_realigning_planes=True
         ) -> tuple[Array5D[np.floating], str]:
@@ -1346,10 +1382,9 @@ def load_or_compute_remaps_for_sessions(
     Returns (mappings, mappings_file_path)
     """
     sess_names = make_sess_names(sess_ids, tags)
-    sess_ids, tags = split_sess_names(sess_names)
 
     if uuids is None:
-        uuids = [None] * len(sess_ids)
+        uuids = [None] * len(sess_names)
 
     processed_dir = get_processed_dir(mouse_id, rec_type=rec_type)
     alignment_dir = os.path.join(processed_dir, 'alignment')
@@ -1360,8 +1395,6 @@ def load_or_compute_remaps_for_sessions(
 
     mappings_found = [False] * len(sess_names)
     xy_remaps = None
-    loaded_from_untagged = False
-    mapping_load_path = None
 
     # gather data needed to tell whether mappings match (and to save at the end)
     matching_info: list[RemapMatchingInfo] = []
@@ -1371,11 +1404,11 @@ def load_or_compute_remaps_for_sessions(
             sessinfo.select_cnmf_run(uuid, quiet=True, save=False)
         matching_info.append(RemapMatchingInfo(sess_name=sess_name, metadata=sessinfo.metadata, params=sessinfo.params))
 
-    if use_saved_mappings is False:
-        logging.info('Not trying to load mappings since use_saved_mappings is false')
-    elif not os.path.exists(alignment_dir):
+    if not os.path.exists(alignment_dir):
         logging.info('Alignment dir not found; creating')
         os.mkdir(alignment_dir)
+    elif use_saved_mappings is False:
+        logging.info('Not trying to load mappings since use_saved_mappings is false')
     else:
         # check files to find which has (the most) matching sessions, including params - start with tagged, then untagged
         files_to_check = get_all_timestamped_files(alignment_dir, untagged_fn_pattern)
@@ -1418,28 +1451,19 @@ def load_or_compute_remaps_for_sessions(
     
     if planewise:
         xy_remaps = compute_planewise_remaps_for_sessions(
-            mouse_id, sess_ids, rec_type=rec_type, tags=tags, rigid_offsets=rigid_offsets, use_rigid_offsets_for_yx_guess=use_rigid_offsets_for_yx_guess,
+            mouse_id, sess_names, rec_type=rec_type, rigid_offsets=rigid_offsets, use_rigid_offsets_for_yx_guess=use_rigid_offsets_for_yx_guess,
             max_initial_shift=max_initial_shift, max_additional_shift=max_additional_shift, max_deviation_rigid=max_deviation_rigid,
             projection_params=projection_params, precomputed_remaps=xy_remaps, precomputed_mask=mappings_found, after_realigning_planes=after_realigning_planes
         )
     else:
         xy_remaps = compute_flat_remaps_for_sessions(
-            mouse_id, sess_ids, rec_type=rec_type, tags=tags, rigid_offsets=rigid_offsets if use_rigid_offsets_for_yx_guess else None,
+            mouse_id, sess_names, rec_type=rec_type, rigid_offsets=rigid_offsets if use_rigid_offsets_for_yx_guess else None,
             max_initial_shift=max_initial_shift, max_additional_shift=max_additional_shift, max_deviation_rigid=max_deviation_rigid,
             projection_params=projection_params, precomputed_remaps=xy_remaps, precomputed_mask=mappings_found, after_realigning_planes=after_realigning_planes
         )
 
     # save for next time
     logging.info('Saving X/Y mappings')
-    if save_mappings_with_grouptag is None:
-        # decide whether to overwrite existing untagged file, if any
-        if not loaded_from_untagged:
-            save_mappings_with_grouptag = False
-        else:
-            assert mapping_load_path is not None
-            # check which sessions are saved in the file and only overwrite if all of the saved sessions are present here
-            with np.load(mapping_load_path) as untagged_f:
-                save_mappings_with_grouptag = all(saved_sess in sess_names for saved_sess in untagged_f['sess_names'])
 
     save_file_pattern = tagged_fn_pattern if tagged_fn_pattern and save_mappings_with_grouptag else untagged_fn_pattern
     mapping_save_path = os.path.join(alignment_dir, make_timestamped_filename(save_file_pattern))
@@ -1454,8 +1478,8 @@ def load_or_compute_remaps_for_sessions(
 
 def align_templates_multisession(
         mouse_id: int, sess_ids: Sequence[int], rec_type='learning_ppc',
-        tags: Union[None, str, Sequence[Optional[str]]] = None,
-        align_options: Optional[dict] = None, template_params: Optional[dict] = None,
+        tags: Union[str, Sequence[Optional[str]], None] = None,
+        align_options: Optional[AlignOptions] = None, use_opt_flow=False, template_params: Optional[dict] = None,
         yx_position_guesses: Union[Sequence, np.ndarray, None] = None) -> list[tuple[np.ndarray, np.ndarray]]:
     """
     Just align templates (projections) from the given sessions, in an iterative fashion (1 to 2, 2 to 3, ..., n-1 to n).
@@ -1464,16 +1488,14 @@ def align_templates_multisession(
     yx_position_guesses: relative position of each session in (y, x) image coordinates, used as a hint for alignment.
         Shape should be n_sessions x 2.
     """
-    if not isinstance(tags, Sequence):
+    if isinstance(tags, (str, type(None))):
             tags = [tags] * len(sess_ids)
         
     if template_params is None:
         template_params = {'type': 'mean', 'norm_medw': 25}
     
     if align_options is not None and 'use_opt_flow' in align_options:
-        use_opt_flow = align_options.pop('use_opt_flow')
-    else:
-        use_opt_flow = False
+        raise ValueError('"use_opt_flow" in align_options is no longer supported; pass as a separate argument')
 
     # make template for each session
     templates: list[np.ndarray] = []
@@ -1486,10 +1508,10 @@ def align_templates_multisession(
         if n_planes is None:
             n_planes = info.metadata['num_planes']
         elif n_planes != info.metadata['num_planes']:
-            raise RuntimeError(f'Mismatch in number of planes in session {sess_id}{tag if tag else ""}')
+            raise RuntimeError(f'Mismatch in number of planes in session {sess_id}{tag or ""}')
         
         if info.mc_result is None:
-            raise RuntimeError(f'Motion correction not done in session {sess_id}{tag if tag else ""}')
+            raise RuntimeError(f'Motion correction not done in session {sess_id}{tag or ""}')
         borders.append(BorderSpec.max(*info.mc_result.border_asym))
         templates.append(info.get_projection_for_seed(**template_params)[0])
     assert n_planes is not None, 'No sessions processed'
@@ -1507,7 +1529,7 @@ def guess_yx_positions_multiple(
     offsets of a sequence of templates. The output is a len(templates) x 2 matrix of relative
     positions (in pixels) that can be used as an input to align_templates_multiple, etc.
     """
-    align_options = {'max_shifts': (max_shift, max_shift), 'max_deviation_rigid': 0}
+    align_options = AlignOptions(max_shifts=(max_shift, max_shift), max_deviation_rigid=0)
     xy_remaps = align_templates_multiple(templates, borders, use_opt_flow=False, align_options=align_options, n_planes=1)
 
     # collect results into matrix; take advantage of the fact that the remap matrices are uniform except for the offset
@@ -1532,7 +1554,7 @@ def guess_yx_positions_planewise(
         raise ValueError('All template mappings must have the same number of planes')
     
     # do the planewise rigid alignment
-    align_options = {'max_shifts': (max_shift, max_shift), 'max_deviation_rigid': 0}
+    align_options = AlignOptions(max_shifts=(max_shift, max_shift), max_deviation_rigid=0)
     xy_remaps = align_templates_multiple(template_mappings, borders, use_opt_flow=False, align_options=align_options)
 
     # extract rigid shift for each plane
@@ -1572,6 +1594,9 @@ def compute_ROI_distance(
     thr_method: Literal['nrg', 'max'] = 'max', thr=0., max_dist=10., A1_has_comp_per_plane: Optional[onp.Array2D[np.bool_]] = None,
     do_thr_A1=True, do_thr_A2=True, include_distance_in_cost=False) -> onp.Array2D[np.floating]:
     """Compute cost matrix for ROI matches, to use in Hungarian algorithm-based methods"""
+    A1 = sparse.csc_matrix(A1, copy=do_thr_A1)  # must make a copy if we are thresholding
+    A2 = sparse.csc_matrix(A2, copy=do_thr_A2)
+
     if com1 is None:
         com1 = my_com(A1, *dims)
 
@@ -1584,7 +1609,7 @@ def compute_ROI_distance(
     for A, do_thr in zip([A1, A2], [do_thr_A1, do_thr_A2]):
         if do_thr and A.dtype.kind != 'b':  # (if not already binary)
             footprint_utils.threshold_sparse_footprints_inplace(A, method=thr_method, thr=thr)
-            A_tr.append(A > 0)  # type: ignore
+            A_tr.append(A > 0)
         else:
             A_tr.append(A)
 
@@ -1596,7 +1621,7 @@ def register_ROIs(
     A1: MaybeSparse, A2: MaybeSparse, dims: tuple[int, ...], template1: Optional[np.ndarray] = None, template2: Optional[np.ndarray] = None,
     align_flag=True, xy_remap: Optional[tuple[np.ndarray, np.ndarray]] = None, com1: Optional[np.ndarray] = None, com2: Optional[np.ndarray] = None,
     D: Optional[list[np.ndarray]] = None, D_pow: Optional[np.ndarray] = None, thr_method: Literal['nrg', 'max'] = 'max', thr=0., use_opt_flow=False,
-    thresh_cost=.7, max_dist=10., print_assignment=False, align_options: Optional[dict] = None, n_planes=1, border: Union[BorderSpec, int] = 0,
+    thresh_cost=.7, max_dist=10., print_assignment=False, align_options: Optional[AlignOptions] = None, n_planes=1, border: Union[BorderSpec, int] = 0,
     template2_shift_guess: tuple[float, float] = (0, 0), A1_has_comp_per_plane: Optional[onp.Array2D[np.bool_]] = None,
     do_thr_A1=True, do_thr_A2=True) -> RegisterROIsResults:
     """
@@ -1611,9 +1636,8 @@ def register_ROIs(
         in which A1 has nonzero pixels (for each cell)
     do_thr_A1, do_thr_A2: set to false to skip thresholding and use non-binary values (weighted Jaccard)
     """
-
-    A1 = sparse.csc_matrix(A1, copy=D is None and do_thr_A1)  # must make a copy if we are thresholding
-    A2 = sparse.csc_matrix(A2, copy=D is None and do_thr_A2)
+    A1 = sparse.csc_matrix(A1)
+    A2 = sparse.csc_matrix(A2)
     
     if xy_remap is None and align_flag and (template1 is not None and template2 is not None):
         if template1 is None or template2 is None:
@@ -1678,7 +1702,7 @@ def register_ROIs_multiple(
         use_opt_flow=False,
         thresh_cost=.7,
         max_dist=10,
-        align_options: Optional[dict] = None,
+        align_options: Optional[AlignOptions] = None,
         xy_remaps: Optional[Sequence[tuple[np.ndarray, np.ndarray]]] = None,
         n_planes=1,
         borders: Optional[Sequence[Union[BorderSpec, int]]] = None,
@@ -1748,12 +1772,12 @@ def register_ROIs_multiple(
     """
     logger = logging.getLogger("caiman")
 
-    if align_options is not None:
-        use_opt_flow = align_options.pop('use_opt_flow', use_opt_flow)
+    if align_options is not None and 'use_opt_flow' in align_options:
+        raise ValueError('"use_opt_flow" no longer supported in align_options; pass as a separate argument')
 
     n_sessions = len(A)
     if n_sessions <= 1:
-        raise Exception('number of sessions must be greater than 1')
+        raise ValueError('number of sessions must be greater than 1')
 
     if xy_remaps is not None:
         if len(xy_remaps) != n_sessions - 1:
@@ -1781,7 +1805,10 @@ def register_ROIs_multiple(
     costs: list[np.ndarray] = []
     all_performance: list[dict[str, float]] = []
     xy_remaps_out: list[tuple] = []  # mappings from n-1 to n for n in range(1, n_sessions)
+
+    # add null values for first session to matchings and costs
     matchings.append(np.arange(A_union.shape[-1], dtype=int))
+    costs.append(np.full(A_union.shape[-1], np.nan))
 
     for sess, xy_remap in zip(range(1, n_sessions), xy_remaps_in):
         reg_results = register_ROIs(
@@ -1822,9 +1849,9 @@ def register_ROIs_multiple(
 
 def register_ROIs_multisession(
         mouse_id: int, sess_ids: Sequence[int], allow_gaps: bool = False, 
-        rec_type: str = 'learning_ppc', tags: Union[None, str, Sequence[Optional[str]]] = None,
+        rec_type: str = 'learning_ppc', tags: Union[str, Sequence[Optional[str]], None] = None,
         grouptag: Optional[str] = None, force: bool = False,
-        use_accepted_only=False, align_flag=True, align_options: Optional[dict] = None,
+        use_accepted_only=False, align_flag=True, align_options: Optional[AlignOptions] = None, use_opt_flow=False,
         xy_remaps: Optional[Sequence[tuple[np.ndarray, np.ndarray]]] = None,
         yx_position_guesses: Union[Sequence, np.ndarray, None] = None,
         template_rec_type: Optional[str] = None, template_params: Optional[dict] = None,
@@ -1883,7 +1910,7 @@ def register_ROIs_multisession(
     included_rois: list[np.ndarray] = []
     rec_dates: list[date] = []
 
-    if not isinstance(tags, Sequence):
+    if isinstance(tags, (str, type(None))):
         tags = [tags] * len(sess_ids)
 
     for sess_id, tag in zip(sess_ids, tags):
@@ -1898,7 +1925,7 @@ def register_ROIs_multisession(
                 raise
 
         if info.cnmf_fit is None or info.cnmf_fit.estimates.A is None:
-            raise RuntimeError(f'CNMF not run for session {sess_id}{tag if tag else ""}')
+            raise RuntimeError(f'CNMF not run for session {sess_id}{tag or ""}')
 
         if dims is None:
             dims = info.cnmf_fit.estimates.dims
@@ -1908,11 +1935,11 @@ def register_ROIs_multisession(
         if n_planes is None:
             n_planes = info.metadata['num_planes']
         elif n_planes != info.metadata['num_planes']:
-            raise RuntimeError(f'Mismatch in number of planes in session {sess_id}{tag if tag else ""}')
+            raise RuntimeError(f'Mismatch in number of planes in session {sess_id}{tag or ""}')
         
         # get border from motion correction results
         if info.mc_result is None:
-            raise RuntimeError(f'Motion correction not run for session {sess_id}{tag if tag else ""}')
+            raise RuntimeError(f'Motion correction not run for session {sess_id}{tag or ""}')
         
         borders.append(BorderSpec.max(*info.mc_result.border_asym))
 
@@ -1926,7 +1953,8 @@ def register_ROIs_multisession(
         uuid = info.get_selected_uuid()
         assert uuid is not None, 'Should have a selected UUID if there are CNMF results'
         cnmf_uuids.append(uuid)
-        assert (rec_date := info.scan_day) is not None, 'Should know the date of the session'
+        rec_date = info.scan_day
+        assert rec_date is not None, 'Should know the date of the session'
         rec_dates.append(rec_date)
 
         if use_accepted_only:
@@ -1947,7 +1975,8 @@ def register_ROIs_multisession(
         if template_rec_type is None:
             template_rec_type = rec_type
         xy_remaps = align_templates_multisession(
-            mouse_id, sess_ids=processed_sess_ids, rec_type=template_rec_type, tags=processed_tags, align_options=align_options,
+            mouse_id, sess_ids=processed_sess_ids, rec_type=template_rec_type, tags=processed_tags,
+            align_options=align_options, use_opt_flow=use_opt_flow,
             template_params=template_params, yx_position_guesses=yx_position_guesses)
 
     spatial_union, assignments, matchings, all_performance, xy_remappings, costs = register_ROIs_multiple(
@@ -1965,10 +1994,10 @@ def register_ROIs_multisession(
         mouse_id=mouse_id,
         included_rois=included_rois,
         rec_type=rec_type,
-        processed_sess_ids=np.array(processed_sess_ids),
-        processed_tags=[tag if tag else '' for tag in processed_tags],
+        processed_sess_ids=processed_sess_ids,
+        processed_tags=[tag or '' for tag in processed_tags],
         cnmf_uuids=cnmf_uuids,
-        grouptag=grouptag if grouptag else '',
+        grouptag=grouptag or '',
         spatial_union=spatial_union,
         assignments=assignments,
         accepted=accepted,
@@ -2004,7 +2033,7 @@ def save_multisession(save_data: dict) -> str:
     return filepath
 
 
-def tabularize_multisession_data(*, mouse_id: int, processed_sess_ids: Iterable[Union[int, np.integer]], processed_tags: Sequence[Optional[str]],
+def tabularize_multisession_data(*, mouse_id: Union[int, str], processed_sess_ids: Sequence[int], processed_tags: Sequence[Optional[str]],
                                  included_rois: list[np.ndarray], accepted: np.ndarray, cnmf_uuids: list[str],
                                  assignments: np.ndarray, matchings: list[np.ndarray], costs: list[np.ndarray],
                                  center_of_mass: Optional[np.ndarray] = None, dates: list[date], **other_data) -> dict:
@@ -2119,13 +2148,14 @@ def load_multisession(multisession_res_path: str) -> dict:
 
         if 'dates' not in data:
             data['dates'] = []
-            for sess_id, tag, uuid in zip(data['processed_sess_ids'], data['processed_tags'], data['cnmf_uuids']):
+            for sess_id, tag in zip(data['processed_sess_ids'], data['processed_tags']):
                 sessinfo = cma.load_latest(data['mouse_id'], sess_id, rec_type=data['rec_type'], tag=tag)
-                assert (rec_date := sessinfo.scan_day) is not None, 'Should know scan day'
+                rec_date = sessinfo.scan_day
+                assert rec_date is not None, 'Should know scan day'
                 data['dates'].append(rec_date)
 
         if 'costs' not in data:
-            data['costs'] = [np.full_like(matching, np.nan) for matching in data['matchings']]
+            data['costs'] = [np.full_like(matching, np.nan, dtype=float) for matching in data['matchings']]
 
         data = tabularize_multisession_data(**data)
     return data
@@ -2201,17 +2231,16 @@ def save_matched_thumbnails(multisession_res: dict, union_cell_ids: onp.ToJustIn
 
 def get_zmax_templates_and_borders_multisession(
         mouse_id: Union[int, str], sess_ids: Sequence[Union[int, str]], rec_type='learning_ppc',
-        tags: Union[None, Sequence[Optional[str]]] = None, projection_params: Optional[Union[str, dict]] = None,
+        tags: Union[Sequence[Optional[str]], None] = None, projection_params: Optional[Union[str, dict]] = None,
         include_dead_pixel_border=False, after_realigning_planes=True) -> tuple[list[onp.Array2D], list[BorderSpec]]:
     """Load max-z templates and borders for a series of sessions (helper for register_ROIS_multisession_3D)"""
-    if tags is None:
-        tags = [None] * len(sess_ids)
+    sess_names = make_sess_names(sess_ids, tags)
     
     templates: list[onp.Array2D] = []
     borders: list[BorderSpec] = []
-    for sess_id, tag in zip(sess_ids, tags):
-        logging.debug(f'Getting z-max projection for session {sess_id}')
-        sessinfo = cma.load_latest(mouse_id, sess_id, tag=tag, rec_type=rec_type)
+    for sess_name in sess_names:
+        logging.debug(f'Getting z-max projection for session {sess_name}')
+        sessinfo = cma.load_latest(mouse_id, sess_name, rec_type=rec_type)
         templates.append(sessinfo.get_zmax_projection(
             projection_params=projection_params, realigned_from_mcorr=after_realigning_planes))
 
@@ -2230,7 +2259,10 @@ def get_zmax_templates_and_borders_multisession(
             ndead_max = 0 if ndead is None else max(ndead)
             shift_max = 0 if offset is None else math.ceil(abs(offset) / 2)
             n_to_clip = max(ndead_max + shift_max - crop.left, 0)
-            border = BorderSpec.max(border, BorderSpec(left=n_to_clip))
+
+            # changed 12/21: add rather than taking max, we want to offset the left border
+            # this far from the previous border (edge of image)
+            border = border.increased(BorderSpec(left=n_to_clip))
 
         borders.append(border)
     return templates, borders
@@ -2238,18 +2270,17 @@ def get_zmax_templates_and_borders_multisession(
 
 def get_z_mapping_templates_and_borders_multisession(
         mouse_id: Union[int, str], sess_ids: Sequence[Union[int, str]], z_offsets_um: onp.Array1D[np.floating],
-        rec_type='learning_ppc', tags: Union[None, Sequence[Optional[str]]] = None,
+        rec_type='learning_ppc', tags: Union[Sequence[Optional[str]], None] = None,
         projection_params: Optional[Union[str, dict]] = None, include_dead_pixel_border=False,
         after_realigning_planes=True) -> tuple[list[dict[float, onp.Array2D]], list[list[BorderSpec]]]:
     """Load dict from Z position in um to plane projection for each given session, along with borders"""
-    if tags is None:
-        tags = [None] * len(sess_ids)
+    sess_names = make_sess_names(sess_ids, tags)
 
     templates: list[dict[float, onp.Array2D]] = []
     borders: list[list[BorderSpec]] = []
-    for sess_id, tag, z_offset in zip(sess_ids, tags, z_offsets_um):
-        logging.debug(f'Getting mapping from z to plane projections for session {sess_id}')
-        sessinfo = cma.load_latest(mouse_id, sess_id, tag=tag, rec_type=rec_type)
+    for sess_name, z_offset in zip(sess_names, z_offsets_um):
+        logging.debug(f'Getting mapping from z to plane projections for session {sess_name}')
+        sessinfo = cma.load_latest(mouse_id, sess_name, rec_type=rec_type)
         if projection_params is None:
             plane_projections = sessinfo.get_plane_projections_used_for_seed(
                 exclude_border=False, realigned_from_mcorr=after_realigning_planes)
@@ -2391,8 +2422,7 @@ def make_cross_session_projection(
         z_weight_sigma_um=4., z_avg_type: Literal['weighted_mean', 'weighted_median'] = 'weighted_median',
         use_saved_mappings: Optional[bool] = None, after_realigning_planes=True,
         # arguments relevant if computing new mappings:
-        save_mappings_with_grouptag: Optional[bool] = None,
-        max_initial_shift=50, max_additional_shift=10, max_deviation_rigid=3
+        save_mappings_with_grouptag=False, max_initial_shift=50, max_additional_shift=10, max_deviation_rigid=3
         ) -> np.ndarray:
     """
     Make a weighted median of projections of planes from all specified sessions, mapped to the
@@ -2492,7 +2522,7 @@ def make_cross_session_projection(
 
 
 @dataclass
-class SessionMappingData(Protocol):
+class SessionMappingData(ABC):
     """Stores info about ROIs in a session and mappings to other sessions"""
     mouse_id: Union[int, str] = field()  # explicit field() needed so type checker doesn't think it's abstract
     sess_name: str = field()
@@ -2510,18 +2540,18 @@ class SessionMappingData(Protocol):
     accepted: onp.Array1D[np.integer] = field(init=False) # idx_components
     snr: onp.Array1D[np.floating] = field(init=False)
     uuid: str = field(init=False) # UUID of the CNMF run
-    matchings: onp.Array1D[np.integer] = field(init=False) # union cell IDs of matched components
-    costs: onp.Array1D[np.floating] = field(init=False)  # matching cost of matched cells; nan for unmatched
     session_cell_ids: onp.Array1D[np.integer] = field(init=False)  # same length as matchings with the session cell IDs (defaults to all, in order)
     scan_date: date  = field(init=False) # scan day
     com: ScaledDataFrame = field(init=False)  # centers of mass 
 
     
     @property
+    @abstractmethod
     def footprints(self) -> MaybeSparse:
         ...
 
     @property
+    @abstractmethod
     def footprint_dims(self) -> tuple[int, ...]:
         """Dimensions of footprints (e.g., could be 2D or 3D)"""
         ...
@@ -2535,6 +2565,10 @@ class SessionMappingData(Protocol):
     @property
     def n_plane_pixels(self) -> int:
         return self.dims[0] * self.dims[1]
+
+    @property
+    def n_cells(self) -> int:
+        return self.session_cell_ids.size
 
 
     def __post_init__(
@@ -2551,7 +2585,8 @@ class SessionMappingData(Protocol):
             self.uuid = uuid
 
         self.dims = sessinfo.plane_size
-        assert (scan_day := sessinfo.scan_day) is not None, 'Should know recording date'
+        scan_day = sessinfo.scan_day
+        assert scan_day is not None, 'Should know recording date'
         self.scan_date = scan_day
 
         if sessinfo.cnmf_fit is None:
@@ -2565,16 +2600,12 @@ class SessionMappingData(Protocol):
             raise RuntimeError('No idx_components or snr; evaluation not run?')
 
         self.accepted = est.idx_components
-        self.snr = est.SNR_comp
         if cell_id_subset is None:
-            n_cells = est.A.shape[1]
-            self.session_cell_ids = np.arange(n_cells)
+            self.session_cell_ids = np.arange(est.A.shape[1])
         else:
-            n_cells = len(cell_id_subset)
             self.session_cell_ids = cell_id_subset
 
-        self.matchings = np.full(n_cells, -1, dtype=int)
-        self.costs = np.full(n_cells, np.nan)
+        self.snr = est.SNR_comp[self.session_cell_ids]
 
         # compute centers of mass
         self.com = sessinfo.get_coms_3d(
@@ -2630,6 +2661,10 @@ class SessionMappingDataWithWeightedFootprints(SessionMappingData):
 
     def get_flat_footprints_mapped_to_session(
         self, sess_name: str, which_cells: Union[slice, onp.Array1D] = slice(None)) -> sparse.csc_matrix[np.floating]:
+        """
+        Get selected footprints mapped to the session with the given name.
+            which_cells is an index into the cells included in this session (not session cell IDs).
+        """
         try:
             xy_mapping = self.xy_mappings_to_others[sess_name]
         except KeyError:
@@ -2640,7 +2675,10 @@ class SessionMappingDataWithWeightedFootprints(SessionMappingData):
     
     def get_flat_footprints_and_coms_mapped_to_session(
         self, to_sess: Self, which_cells: Union[slice, onp.Array1D] = slice(None)) -> tuple[sparse.csc_matrix[np.floating], ScaledDataFrame]:
-        """Get footprints along with 3D COMs in um, mapped to given session"""
+        """
+        Get footprints along with 3D COMs in um, mapped to given session
+            which_cells is an index into the cells included in this session (not session cell IDs).
+        """
         sess_name = to_sess.sess_name
         try:
             xy_mapping = self.xy_mappings_to_others[sess_name]
@@ -2648,7 +2686,7 @@ class SessionMappingDataWithWeightedFootprints(SessionMappingData):
             raise ValueError(f'No mapping known from session {self.sess_name} to session {sess_name}')
 
         fps = self.get_flat_footprints_mapped_to_session(sess_name, which_cells)
-        coms = remap_points_from_df(self.com.loc[which_cells, :], *xy_mapping)
+        coms = remap_points_from_df(self.com.iloc[which_cells, :], *xy_mapping)
         return fps, coms
 
 
@@ -2706,6 +2744,10 @@ class SessionMappingDataWithWeighted3DFootprints(SessionMappingDataWithWeightedF
     
     def get_flat_footprints_mapped_to_session(
         self, sess_name: str, which_cells: Union[slice, onp.Array1D] = slice(None)) -> sparse.csc_matrix[np.floating]:
+        """
+        Get selected footprints mapped to the session with the given name.
+            which_cells is an index into the cells included in this session (not session cell IDs).
+        """
         mapped_footprints = self.fp_per_plane.select_and_copy(which_cells)
         mapped_footprints.remap(self.xy_mappings_to_others, to_sess=sess_name)
 
@@ -2736,6 +2778,10 @@ class SessionMappingDataWithWeighted3DFootprints(SessionMappingDataWithWeightedF
     
     def get_flat_footprints_and_coms_mapped_to_session(
         self, to_sess: Self, which_cells: Union[slice, onp.Array1D] = slice(None)) -> tuple[sparse.csc_matrix[np.floating], ScaledDataFrame]:
+        """
+        Get footprints along with 3D COMs in um, mapped to given session
+            which_cells is an index into the cells included in this session (not session cell IDs).
+        """
         # first map the footprints, then get the COMs from the unflattened footprints, finally flatten the footprints
         mapped_footprints, coms = self.get_mapped_footprints_and_3d_coms(to_sess, which_cells, binarize=False)
 
@@ -2773,8 +2819,18 @@ class KAPSettings:
         super().__setattr__(prop, val)
 
 
+@dataclass(frozen=True)
+class MatchingResults:
+    """Results of a sequential or KAP matching run"""
+    sess_names: Sequence[str]
+    n_cells_union: int
+    matchings: Sequence[onp.Array1D[np.integer]]  # union cell IDs for each session
+    costs: Sequence[onp.Array1D[np.floating]]
+    pairwise_match_costs: list[pd.DataFrame | None] | None = None  # for KAP only
+
+
 @dataclass
-class SessionMatcher(Protocol):
+class SessionMatcher[SessionDataType: SessionMappingData](ABC):
     """Abstract protocol for computing matchings between sessions"""
     # Required regular parameters
     mouse_id: Union[int, str] = field()
@@ -2785,7 +2841,7 @@ class SessionMatcher(Protocol):
     daily_offsets_um: InitVar[Optional[ScaledDataFrame]] = None
 
     # data from each session filled in by post_init
-    session_data: tuple[SessionMappingData, ...] = field(init=False)
+    session_data: tuple[SessionDataType, ...] = field(init=False)
     dims: tuple[int, int] = field(init=False) # (plane dims)
 
     # regular parameters
@@ -2801,15 +2857,12 @@ class SessionMatcher(Protocol):
     n_matched_weight: float = 0.5
     only_count_accepted_for_n_matched: bool = False
     
-    # matching result
-    n_cells_union: int = field(init=False)
-    # when using KAP method, pairwise matching cost of each clique (None for non-matched cells)
-    pairwise_match_costs: Optional[list[Optional[pd.DataFrame]]] = None
-
     # state for sequential matching
+    n_cells_union: int = field(init=False)
+    matchings: list[onp.Array1D[np.integer]] = field(init=False)
+    costs: list[onp.Array1D[np.floating]] = field(init=False)
     n_matched: onp.Array1D[np.integer] = field(init=False)
     n_matched_and_accepted: onp.Array1D[np.integer] = field(init=False)
-
 
     @property
     def n_sessions(self) -> int:
@@ -2826,15 +2879,16 @@ class SessionMatcher(Protocol):
         return self.dims[0] * self.dims[1]
 
 
+    @abstractmethod
     def construct_session_mapping_data(
         self, sess_name: str, remaps_to_others: dict[str, onp.Array3D[np.floating]], session_z_offset_um: Optional[float]
-        ) -> SessionMappingData:
+        ) -> SessionDataType:
         """Make SessionMappingData of the correct type for the given session"""
         ...
 
     def __post_init__(self, xy_remaps: Array5D[np.floating], daily_offsets_um: Optional[ScaledDataFrame]):
 
-        session_data: list[SessionMappingData] = []
+        session_data: list[SessionDataType] = []
         dims: Optional[tuple[int, int]] = None
 
         for i, (sess_name, remaps_to_others) in enumerate(zip(self.sess_names, xy_remaps)):
@@ -2843,7 +2897,7 @@ class SessionMatcher(Protocol):
             if daily_offsets_um is None:
                 session_z_offset_um = None
             else:
-                session_z_offset_um = daily_offsets_um.iloc[i].at['z']
+                session_z_offset_um = daily_offsets_um.loc[sess_name].at['z']
             
             this_sess_data = self.construct_session_mapping_data(
                 sess_name=sess_name, remaps_to_others=remap_dict, session_z_offset_um=session_z_offset_um)
@@ -2862,6 +2916,7 @@ class SessionMatcher(Protocol):
         self.dims = dims
 
 
+    @abstractmethod
     def map_footprints_and_coms_from_sessions(
         self, to_session_idx: int, n_cells_result: int, index_map: Mapping[int, onp.Array2D[np.integer]]
         ) -> tuple[sparse.csc_matrix, onp.Array2D[np.floating]]:
@@ -2869,8 +2924,8 @@ class SessionMatcher(Protocol):
         Create new footprints and centers of mass by mapping them from other sessions to to_session_idx
         and combining. Results have n_cells_result cells.
         The index_map has the following form: Each key is an index into self.session_data.
-            Each value is a 2-column matrix with session cell IDs in the first column
-            and index of the result (e.g., union cell ids) in the second column.
+            Each value is a 2-column matrix with indices into the cells included in loaded sesion data
+            in the first column and index of the result (e.g., union cell ids) in the second column.
         """
         ...
 
@@ -2880,7 +2935,8 @@ class SessionMatcher(Protocol):
         self.n_cells_union = 0
         self.n_matched = np.zeros((0,), dtype=int)
         self.n_matched_and_accepted = np.zeros((0,), dtype=int)
-        self.pairwise_match_costs = None
+        self.matchings = [np.full(sess.n_cells, -1) for sess in self.session_data]
+        self.costs = [np.full(sess.n_cells, np.nan) for sess in self.session_data]
 
 
     def build_union_footprints_to_match_session(
@@ -2890,12 +2946,12 @@ class SessionMatcher(Protocol):
         # build index map to pass to map_footprints_and_coms_from_sessions
         index_map: dict[int, onp.Array2D[np.integer]] = {}
 
-        for s, other_session in enumerate(self.session_data):
+        for s, other_session_matchings in enumerate(self.matchings):
             if s == to_session_idx:
                 continue
 
             _, inds_of_session, inds_of_union = np.intersect1d(
-                other_session.matchings, cells_to_map, return_indices=True
+                other_session_matchings, cells_to_map, return_indices=True
             )
   
             index_map[s] = np.stack([inds_of_session, inds_of_union], axis=1)
@@ -2911,19 +2967,19 @@ class SessionMatcher(Protocol):
         matched_session_inds = reg_results.matched1
         unmatched_session_inds = reg_results.unmatched1
         matched_union_inds = union_ids_used[reg_results.matched2]
-        to_session.matchings[matched_session_inds] = matched_union_inds
-        to_session.matchings[unmatched_session_inds] = range(
+        self.matchings[to_session_idx][matched_session_inds] = matched_union_inds
+        self.matchings[to_session_idx][unmatched_session_inds] = range(
             self.n_cells_union, self.n_cells_union + len(unmatched_session_inds))
-        to_session.costs[matched_session_inds] = reg_results.costs
-        to_session.costs[unmatched_session_inds] = np.nan
+        self.costs[to_session_idx][matched_session_inds] = reg_results.costs
+        self.costs[to_session_idx][unmatched_session_inds] = np.nan
         self.n_cells_union += len(unmatched_session_inds)
         self.n_matched[matched_union_inds] += 1
         self.n_matched = np.concatenate((self.n_matched, np.ones(len(unmatched_session_inds), dtype=int)))
         self.n_matched_and_accepted = np.concatenate((self.n_matched_and_accepted, np.zeros(len(unmatched_session_inds), dtype=int)))
-        self.n_matched_and_accepted[to_session.matchings[to_session.accepted]] += 1
+        self.n_matched_and_accepted[self.matchings[to_session_idx][to_session.accepted]] += 1
 
 
-    def do_sequential_matching(self):
+    def do_sequential_matching(self) -> MatchingResults:
         """
         Populates "matchings" in all constituent session data objects using an approach that iteratively
         compares sessions to an accumulated library and then merges matched cells with the library
@@ -2932,7 +2988,7 @@ class SessionMatcher(Protocol):
 
         for i, to_session in enumerate(self.session_data):
             logging.info(f'Matching to session {to_session.sess_name}')
-            cells_to_map = np.setdiff1d(np.arange(self.n_cells_union), to_session.matchings)
+            cells_to_map = np.setdiff1d(np.arange(self.n_cells_union), self.matchings[i])
 
             A_union, com_union = self.build_union_footprints_to_match_session(
                 i, cells_to_map, self.n_cells_union)
@@ -2962,6 +3018,14 @@ class SessionMatcher(Protocol):
             # update matchings and other info
             self.finish_matching_to_session(i, reg_results, cells_to_map)
 
+        return MatchingResults(
+            sess_names=self.sess_names,
+            n_cells_union=self.n_cells_union,
+            matchings=self.matchings,
+            costs=self.costs
+        )
+        
+
     def _get_costs_for_session_pair(self, args: PairCostArgs) -> onp.Array2D[np.floating]:
         """Parallel helper for do_k_assignment_matching"""
         source_idx, dest_idx, A_dest, com_dest, A_dest_has_comp_per_plane = args
@@ -2978,7 +3042,7 @@ class SessionMatcher(Protocol):
             include_distance_in_cost=True)
 
 
-    def do_k_assignment_matching(self, settings: KAPSettings, dview: DViewType = None):
+    def do_k_assignment_matching(self, settings: KAPSettings, dview: DViewType = None) -> MatchingResults:
         """
         Uses KAP to solve the K-assignment prolem and produce matches (alternate to do_sequential_matching)
         algo: which version of the algorithm to use, see: https://github.com/inspiros/kap#solving-k-assignment-problem
@@ -3043,7 +3107,7 @@ class SessionMatcher(Protocol):
                 threshold = settings.anypair_initial_thresh
             
             case _:
-                raise ValueError(f'Unknown value {thresh_type} for thresh_type')
+                raise ValueError(f'Unknown value {settings.thresh_type} for thresh_type')
             
         matching_result = k_assignment(
             pair_costs_for_kap, algo=settings.algo, return_free=True, threshold=threshold, time_limit=settings.time_limit)
@@ -3052,12 +3116,15 @@ class SessionMatcher(Protocol):
         logging.info('Assignment done! Saving union cell assignments')
         unmatched: list[tuple[int, int]] = matching_result.free
         cliques: list[list[tuple[int, int]]] = matching_result.cliques
-        self.pairwise_match_costs = []
+        
+        # init results variables
+        matchings = [np.full(sess.n_cells, -1) for sess in self.session_data]
+        costs = [np.full(sess.n_cells, np.nan) for sess in self.session_data]
+        pairwise_match_costs: list[pd.DataFrame | None] = []
 
         union_id = 0  # counter
 
         # process matched cells
-
         for clique in cliques:
             clique = sorted(clique)
 
@@ -3084,43 +3151,47 @@ class SessionMatcher(Protocol):
                 sub_cliques = [clique]
                 sub_clique_costs = [match_pair_costs]
             
-            for sub_clique, costs in zip(sub_cliques, sub_clique_costs):
+            for sub_clique, sub_costs in zip(sub_cliques, sub_clique_costs):
                 if len(sub_clique) > 1:
                     sessions = pd.Series(self.sess_names[ind] for ind, _ in sub_clique)
-                    self.pairwise_match_costs.append(pd.DataFrame(costs, columns=sessions, index=sessions))
+                    pairwise_match_costs.append(pd.DataFrame(sub_costs, columns=sessions, index=sessions))
                 else:
-                    self.pairwise_match_costs.append(None)
+                    pairwise_match_costs.append(None)
 
-                avg_costs = np.sum(costs, axis=0) / (costs.shape[0] - 1)  # exclude self-cost (0)
+                avg_costs = np.sum(sub_costs, axis=0) / (sub_costs.shape[0] - 1)  # exclude self-cost (0)
 
                 for (sess_ind, sess_cell_id), cost in zip(sub_clique, avg_costs):
-                    self.session_data[sess_ind].matchings[sess_cell_id] = union_id               
-                    self.session_data[sess_ind].costs[sess_cell_id] = cost
+                    matchings[sess_ind][sess_cell_id] = union_id               
+                    costs[sess_ind][sess_cell_id] = cost
 
                 union_id += 1
         
         # process unmatched cells
-
         for sess_ind, sess_cell_id in unmatched:
-            self.session_data[sess_ind].matchings[sess_cell_id] = union_id
-            self.session_data[sess_ind].costs[sess_cell_id] = np.nan
-            self.pairwise_match_costs.append(None)
+            matchings[sess_ind][sess_cell_id] = union_id
+            costs[sess_ind][sess_cell_id] = np.nan
+            pairwise_match_costs.append(None)
             union_id += 1
         
-        self.n_cells_union = union_id
+        return MatchingResults(
+            sess_names=self.sess_names,
+            n_cells_union=union_id,
+            matchings=matchings,
+            costs=costs,
+            pairwise_match_costs=pairwise_match_costs
+        )
 
 
 @dataclass
-class FootprintFlatteningMatcher(SessionMatcher):
+class FootprintFlatteningMatcher(SessionMatcher[SessionMappingDataWithWeightedFootprints]):
     """Mapper that uses weights to flatten 3D footprints"""
     planewise_mappings: bool = field(kw_only=True)
-    footprint_weight_method: Literal['mean', 'max'] = field(kw_only=True)
+    footprint_weight_method: Literal['mean', 'max'] = field(kw_only=True)  # only applies to sequential matching
     include_snr_in_weights: bool = False
 
-    session_data: tuple[SessionMappingDataWithWeightedFootprints, ...] = field(init=False)
-
-    # state for matching
+    # state for sequential matching
     max_weights_union: onp.Array1D[np.floating] = field(init=False)
+
 
     def construct_session_mapping_data(
         self, sess_name: str, remaps_to_others: dict[str, onp.Array3D[np.floating]],
@@ -3161,7 +3232,7 @@ class FootprintFlatteningMatcher(SessionMatcher):
         to_session = self.session_data[to_session_idx]
         com_union = np.zeros((n_cells_result, 3))
         A_union = sparse.lil_array((self.n_plane_pixels, n_cells_result))
-        weights_added = np.zeros(n_cells_result)
+        com_weights_added = np.zeros(n_cells_result)
 
         for other_session_idx, indices in index_map.items():
             if indices.size == 0:
@@ -3172,7 +3243,6 @@ class FootprintFlatteningMatcher(SessionMatcher):
             result_inds = indices[:, 1]
 
             A_mapped, coms_mapped = other_session.get_flat_footprints_and_coms_mapped_to_session(to_session, sess_ids)
-
             A_union[:, result_inds] += A_mapped.multiply(other_session.weights[sess_ids])  # type: ignore
             if self.footprint_weight_method == 'mean':
                 weights = other_session.weights[sess_ids]
@@ -3181,13 +3251,20 @@ class FootprintFlatteningMatcher(SessionMatcher):
                 weights = (other_session.weights[sess_ids] == self.max_weights_union[result_inds])
             
             com_union[result_inds, :] += coms_mapped.to_numpy() * weights[:, np.newaxis]
-            weights_added[result_inds] += weights
+            com_weights_added[result_inds] += weights
         
         # Only consider cells that were actually mapped
-        com_union /= weights_added[:, np.newaxis]
+        com_union /= com_weights_added[:, np.newaxis]
         A_union = sparse.csc_matrix(A_union)
 
         return A_union, com_union
+
+
+    def do_k_assignment_matching(self, settings: KAPSettings, dview: DViewType = None) -> MatchingResults:
+        # just check to make sure we don't try to use max footprint weight method for K-assignment matching
+        if self.footprint_weight_method == 'max':
+            raise RuntimeError("'max' footprint_weight_method cannot be used for K-assignment matching")
+        return super().do_k_assignment_matching(settings=settings, dview=dview)
 
 
     def finish_matching_to_session( 
@@ -3207,9 +3284,8 @@ class FootprintFlatteningMatcher(SessionMatcher):
 
 
 @dataclass
-class FootprintInterpolatingMatcher(SessionMatcher):
+class FootprintInterpolatingMatcher(SessionMatcher[SessionMappingDataWithWeighted3DFootprints]):
     """Mapper that uses interpolators to flatten 3D footprints for each Z position"""
-    session_data: tuple[SessionMappingDataWithWeighted3DFootprints, ...] = field(init=False)
     interp_type: Literal['smoothing_spline', 'rbf', 'gaussian'] = 'gaussian'
     include_snr_in_weights: bool = False
 
@@ -3253,15 +3329,15 @@ class FootprintInterpolatingMatcher(SessionMatcher):
                 continue
 
             other_session = self.session_data[other_session_idx]
-            sess_ids = indices[:, 0]
+            sess_inds = indices[:, 0]
             result_inds = indices[:, 1]
 
             # get mapped binarized footprints as well as center of mass for this session
-            mapped_fps, coms = other_session.get_mapped_footprints_and_3d_coms(to_session, sess_ids, binarize=True)
+            mapped_fps, coms = other_session.get_mapped_footprints_and_3d_coms(to_session, sess_inds, binarize=True)
             coms.index = result_inds
 
             # update centers of mass
-            weights = other_session.weights[sess_ids]
+            weights = other_session.weights[sess_inds]
             com_union = cast(ScaledDataFrame, com_union.add(coms * weights[:, np.newaxis], fill_value=0))
             weights_added[result_inds] += weights
 
@@ -3318,11 +3394,11 @@ class FootprintInterpolatingMatcher(SessionMatcher):
 
 
 def register_ROIs_multisession_3D(
-        mouse_id: Union[int, str], sess_ids: Sequence[Union[int, str]], rec_type='learning_ppc', tags: Union[None, Sequence[Optional[str]]] = None,
+        mouse_id: Union[int, str], sess_ids: Sequence[Union[int, str]], rec_type='learning_ppc', tags: Union[Sequence[Optional[str]], None] = None,
         grouptag: Optional[str] = None, thresh_cost=0.8, max_dist_um=20., n_matched_weight=0.,
         pixel_thr_method: Literal['nrg', 'max'] = 'nrg', pixel_thr: Optional[float] = None,
         use_saved_xy_offsets=False, saved_offset_filename_fmt: Optional[str] = '{}_daily_offsets.csv',
-        use_saved_mappings: Optional[bool] = None, save_mappings_with_grouptag: Optional[bool] = None,
+        use_saved_mappings: Optional[bool] = None, save_mappings_with_grouptag=False,
         planewise_mappings=True, only_count_accepted_for_n_matched=False, include_snr_in_weights=False,
         footprint_weight_method: Literal['mean', 'max'] = 'mean', interpolate_union_footprints=True,
         interp_type: Literal['smoothing_spline', 'rbf', 'gaussian'] = 'gaussian',
@@ -3370,10 +3446,9 @@ def register_ROIs_multisession_3D(
             - If None (default), tries to load, and computes whichever are missing if they are not available.
 
         save_mappings_with_grouptag (bool):
-            If new mappings are computed, whether to save them in a file with the grouptag or the general file for this mouse.
-            The mappings do not depend on the matching-related parameters, so most of the time it doesn't make sense to
-            save them separately. However, there is no capacity to merge sets of mappings, so to avoid overwriting, by
-            default they are saved with the grouptag if the main file contains sessions that are not used here.
+            If new mappings are computed, whether the file they're saved in should have the grouptag or not.
+            Since all new files have a timestamp, and when loading all saved files are considered and params are compared,
+            avoiding overwriting is no longer a concern, so this defaults to "False" to maximize usability for other runs.
         
         planewise_mappings (bool):
             Whether to use planewise mapping method rather than assuming that the X/Y mapping is the same for each plane.
@@ -3401,7 +3476,6 @@ def register_ROIs_multisession_3D(
         pixel_thr = 0.9 if pixel_thr_method == 'nrg' else 0.2
 
     sess_names = make_sess_names(sess_ids, tags)
-    sess_ids, tags = split_sess_names(sess_names)
 
     if use_kap and kap_settings is None:
         kap_settings = KAPSettings()
@@ -3434,17 +3508,17 @@ def register_ROIs_multisession_3D(
         offset_file = None
     else:
         daily_offsets_um = load_offsets_for_sessions(
-            mouse_id, sess_ids, rec_type=rec_type, tags=tags, filename_fmt=saved_offset_filename_fmt)
+            mouse_id, sess_names, rec_type=rec_type, filename_fmt=saved_offset_filename_fmt)
         offset_file = saved_offset_filename_fmt.format(mouse_id)
 
         if sort_sessions_by_z_offset:
             med_z = daily_offsets_um['z'].median()
             sort_inds = np.argsort(np.abs(daily_offsets_um['z'].to_numpy() - med_z), stable=True)
-            sess_ids = [sess_ids[i] for i in sort_inds]
-            tags = [tags[i] for i in sort_inds]
-            sess_names = [sess_names[i] for i in sort_inds]
-            daily_offsets_um = daily_offsets_um.iloc[sort_inds, :]
+            daily_offsets_um: ScaledDataFrame = daily_offsets_um.iloc[sort_inds, :]
+            sess_names = daily_offsets_um.index.tolist()
             logging.info('Sorted session order: ' + ', '.join(sess_names))
+
+    sess_ids, tags = split_sess_names(sess_names)
 
     ## Step 2: get nonrigid X/Y mappings between sessions
     xy_remaps, xy_remap_path = load_or_compute_remaps_for_sessions(
@@ -3462,7 +3536,7 @@ def register_ROIs_multisession_3D(
         SessionMatcherClass = partial(FootprintFlatteningMatcher,
             planewise_mappings=planewise_mappings, footprint_weight_method=footprint_weight_method)
     
-    session_matcher = SessionMatcherClass(
+    session_matcher: SessionMatcher = SessionMatcherClass(
         mouse_id=mouse_id, sess_names=sess_names, xy_remaps=xy_remaps, rec_type=rec_type,
         daily_offsets_um=daily_offsets_um, pixel_thr_method=pixel_thr_method, pixel_thr=pixel_thr,
         n_matched_weight=n_matched_weight, only_count_accepted_for_n_matched=only_count_accepted_for_n_matched,
@@ -3472,55 +3546,38 @@ def register_ROIs_multisession_3D(
 
     ## Step 4: Do the matching
     if kap_settings is None:
-        session_matcher.do_sequential_matching()
+        matching_res = session_matcher.do_sequential_matching()
         ## TODO: could add a merging step between union cell IDs that don't appear in the same
         # sessions and have max cost below a lower threshold
     else:
-        session_matcher.do_k_assignment_matching(settings=kap_settings, dview=dview)
+        matching_res = session_matcher.do_k_assignment_matching(settings=kap_settings, dview=dview)
     
     ## Step 5: compile data and save
     matchings: list[np.ndarray] = []
     costs: list[np.ndarray] = []
     included_rois: list[np.ndarray] = []
-    assignments = np.full((session_matcher.n_cells_union, len(sess_names)), np.nan)
-    accepted = np.zeros((session_matcher.n_cells_union, len(sess_names)), dtype=bool)
+    assignments = np.full((matching_res.n_cells_union, len(sess_names)), np.nan)
+    accepted = np.zeros((matching_res.n_cells_union, len(sess_names)), dtype=bool)
 
-    for sess, assgn_col, accept_col in zip(session_matcher.session_data, assignments.T, accepted.T):
-        matchings.append(sess.matchings)
-        costs.append(sess.costs)
+    for i, (sess, assgn_col, accept_col) in enumerate(zip(session_matcher.session_data, assignments.T, accepted.T)):
+        matchings.append(matching_res.matchings[i])
+        costs.append(matching_res.costs[i])
         this_included_rois = sess.session_cell_ids
         included_rois.append(this_included_rois)
-        assgn_col[sess.matchings] = this_included_rois
-        accept_col[sess.matchings] = np.isin(this_included_rois, sess.accepted)
+        assgn_col[matchings[-1]] = this_included_rois
+        accept_col[matchings[-1]] = np.isin(this_included_rois, sess.accepted)
     
-    save_data = {
-        'mouse_id': mouse_id,
-        'included_rois': included_rois,
-        'rec_type': rec_type,
-        'processed_sess_ids': np.array(sess_ids),
-        'processed_tags': [tag if tag else '' for tag in tags],
-        'cnmf_uuids': [sess.uuid for sess in session_matcher.session_data],
-        'grouptag': grouptag if grouptag else '',
-        'assignments': assignments,
-        'accepted': accepted,
-        'matchings': matchings,
-        'costs': costs,
-        'cell_subset_name': '',
-        'xy_remap_file': os.path.split(xy_remap_path)[1],
-        'offset_file': offset_file,
-        'dates': [data.scan_date for data in session_matcher.session_data],
-        'planewise': planewise_mappings,
-        'n_matched_weight': n_matched_weight,
-        'only_count_accepted_for_n_matched': only_count_accepted_for_n_matched,
-        'interpolate_union_footprints': interpolate_union_footprints,
-        'interp_type': interp_type,
-        'after_realigning_planes': True,
-        'use_kap': use_kap,
-        'kap_settings': asdict(kap_settings) if kap_settings else None
-    }
-    if session_matcher.pairwise_match_costs is not None:
-        save_data['pairwise_match_costs'] = session_matcher.pairwise_match_costs
-    save_data = tabularize_multisession_data(**save_data)
+    save_data = tabularize_multisession_data(
+        mouse_id=mouse_id, included_rois=included_rois, rec_type=rec_type, processed_sess_ids=sess_ids,
+        processed_tags=[tag or '' for tag in tags], cnmf_uuids=[sess.uuid for sess in session_matcher.session_data],
+        grouptag=grouptag or '', assignments=assignments, accepted=accepted, matchings=matchings,
+        costs=costs, cell_subset_name='', xy_remap_file=os.path.split(xy_remap_path)[1], offset_file=offset_file,
+        dates=[data.scan_date for data in session_matcher.session_data], planewise=planewise_mappings,
+        n_matched_weight=n_matched_weight, only_count_accepted_for_n_matched=only_count_accepted_for_n_matched,
+        interpolate_union_footprints=interpolate_union_footprints, interp_type=interp_type,
+        after_realigning_planes=True, use_kap=use_kap, kap_settings=asdict(kap_settings) if kap_settings else None,
+        pairwise_match_costs=matching_res.pairwise_match_costs
+    )
     save_multisession(save_data)
     return save_data
 
@@ -3530,6 +3587,7 @@ def rebuild_session_mapping_data_and_footprints(
     """
     Gather session-mapping data and per-plane footprints from a completed multisession alignment run.
         - offset_file: can be provided to override Z offsets or fill in if the file was not saved with results.
+    TODO maybe delete or change to creating a SessionMatcher; since matchings aren't stored in SessionMappingData anymore it's not very useful
     """
     # Unpack align_results into typed variables
     mouse_id: int = align_results['mouse_id']
@@ -3570,7 +3628,6 @@ def rebuild_session_mapping_data_and_footprints(
         sess_name = (other_names := sess_names.copy()).pop(i)
         remap_dict = {name: remap for name, remap in zip(other_names, remaps_to_others)}
         session_cell_ids = matchings.session_cell_id[matchings.sess_name == sess_name].to_numpy()
-        this_matchings = matchings.union_cell_id[matchings.sess_name == sess_name].to_numpy()
 
         if used_interpolator:
             cls = partial(SessionMappingDataWithWeighted3DFootprints, match_using_3d_footprints=True)
@@ -3584,7 +3641,6 @@ def rebuild_session_mapping_data_and_footprints(
             rec_type=rec_type, cell_id_subset=session_cell_ids, session_z_offset_um=z_offset,
             after_realigning_planes=after_realign
         )
-        this_session_data.matchings = this_matchings
         session_data.append(this_session_data)
 
         footprints_per_plane.append(footprint_utils.FootprintsPerPlane.load_from_session(

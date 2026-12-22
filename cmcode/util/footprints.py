@@ -4,14 +4,13 @@ from dataclasses import dataclass, asdict
 from functools import cache
 import logging
 import math
-from typing import Any, Literal, Union, Optional, cast
-from typing_extensions import Self
+from typing import Literal, Union, Optional, cast, Self
 from warnings import warn
 
+from caiman.base.rois import norm_nrg
 import cellpose.models
 import cv2
 import matplotlib.pyplot as plt
-import matplotlib.style as mplstyle
 import numpy as np
 import optype.numpy as onp
 import pandas as pd
@@ -20,13 +19,9 @@ from scipy.ndimage import gaussian_filter
 from scipy import sparse
 import torch
 
-from caiman.base import rois
-from caiman.source_extraction.cnmf.merging import get_ROIs_to_merge
-
 from cmcode import caiman_analysis as cma, cmcustom, caiman_params as cmp
-from cmcode.cmcustom import my_get_contours
 from cmcode.util import scaled
-from cmcode.util.image import make_merge, BorderSpec, shift_image
+from cmcode.util.image import BorderSpec, shift_image
 from cmcode.util.naming import make_sess_name
 from cmcode.util.types import MaybeSparse, ST, Real
 
@@ -65,26 +60,18 @@ def get_threshold_mask_per_comp(
                 yield np.array([], dtype=bool)
             else:
                 yield np.zeros(A.shape[0], dtype=bool)
-        elif use_max:
-            above_thresh = comp > comp.max() * thr
+        else:
+            if use_max:
+                above_thresh = comp > comp.max() * thr
+            else:
+                cumEn = norm_nrg(comp)
+                above_thresh = cumEn < thr
+
             if among_nonzero:
                 yield above_thresh
             else:
                 mask = np.zeros(A.shape[0], dtype=bool)
                 mask[A.indices[A.indptr[c]:A.indptr[c+1]]] = above_thresh
-                yield mask
-        else:
-            idx_sorted = np.argsort(comp)[::-1]
-            cumEn = np.cumsum(comp[idx_sorted]**2)
-            sorted_above_thresh = cumEn < thr * cumEn[-1]
-
-            if among_nonzero:
-                above_thresh = np.zeros(comp.size, dtype=bool)
-                above_thresh[idx_sorted] = sorted_above_thresh
-                yield above_thresh
-            else:
-                mask = np.zeros(A.shape[0], dtype=bool)
-                mask[A.indices[A.indptr[c]:A.indptr[c+1]][idx_sorted]] = sorted_above_thresh
                 yield mask
 
 
@@ -98,7 +85,7 @@ def binarize_footprints(A: MaybeSparse, method: Literal['nrg', 'max'] = 'nrg', t
                         ) -> sparse.csc_matrix[np.bool_]:
     """
     Binarize pixels in each column of A using thresholding method
-    Pass nonempty_filter as a list of indices or binary mask to indicate which columns should be processed.
+    Pass nonempty_filter as a vector of indices or binary mask to indicate which columns should be processed.
     """
     A = sparse.csc_matrix(A)
     if A.dtype == np.bool_:
@@ -120,7 +107,7 @@ def binarize_footprints(A: MaybeSparse, method: Literal['nrg', 'max'] = 'nrg', t
     for c, comp_mask in zip(
         nonempty_filter,
         get_threshold_mask_per_comp(A[:, nonempty_filter], method=method, thr=thr, among_nonzero=False)):
-        A_binarized[int(c), :] = comp_mask
+        A_binarized[int(c), comp_mask] = True
 
     return A_binarized.tocsr().T
     
@@ -138,6 +125,7 @@ def threshold_sparse_footprints_inplace(A: sparse.csc_matrix, method: Literal['n
     remove_data = np.repeat(True, len(remove_rows))
     remove_mask = sparse.coo_matrix((remove_data, (remove_rows, remove_cols)), shape=A.shape)
     A[remove_mask] = 0
+    A.eliminate_zeros()
 
 
 def split_footprints(A: MaybeSparse[ST], n_planes: int) -> list[sparse.csc_matrix[ST]]:
@@ -202,9 +190,9 @@ def collapse_footprints_to_xy(
     for plane_footprints in footprints_per_plane:
         match method:
             case "sum":
-                xy_footprints += plane_footprints
+                xy_footprints = xy_footprints + plane_footprints
             case "nrg":
-                xy_footprints += sparse.csc_matrix(plane_footprints).power(2)
+                xy_footprints = xy_footprints + sparse.csc_matrix(plane_footprints).power(2)
             case _:
                 raise ValueError(f'Unrecognized method {method}')
 
@@ -246,7 +234,7 @@ def binarize_and_collapse_to_xy(
 
 def get_bboxes(
         A: MaybeSparse, dims: tuple[int, int], nonempty_filter: Optional[onp.Array1D[Union[np.bool_, np.integer]]] = None,
-        expand_radius=0) -> list[BorderSpec]:
+        expand_radius=0, assume_no_explicit_zeros=False) -> list[BorderSpec]:
     """For 2D footprints, find the bounding boxes of nonempty pixels"""
     if nonempty_filter is None:
         b_nonempty = np.ones(A.shape[1], dtype=bool)
@@ -268,6 +256,8 @@ def get_bboxes(
                 rows, cols = np.nonzero(fp_2d)
             else:
                 spatial_inds = A.indices[A.indptr[c]:A.indptr[c+1]]
+                if not assume_no_explicit_zeros:
+                    spatial_inds = spatial_inds[A.data[A.indptr[c]:A.indptr[c+1]] != 0]
                 rows = spatial_inds % nrows
                 cols = spatial_inds // nrows
 
@@ -300,9 +290,9 @@ def get_coms_3d(
     spacings: dict[str, Optional[float]] = {'y': um_per_pixel_y, 'x': um_per_pixel_x}
 
     depths = np.array(depths)
-    # if the planes are uniform, we save the spacing; otherwise just set it to None
+    # if the planes are uniform and pixel/um zeros match, we save the spacing; otherwise just set it to None
     spacings_z = np.diff(depths)
-    if spacings_z.size > 0 and np.all(spacings_z == spacings_z[0]):
+    if spacings_z.size > 0 and depths[0] == 0 and np.all(spacings_z == spacings_z[0]):
         spacings['plane'] = float(spacings_z[0])
     else:
         spacings['plane'] = None
@@ -327,7 +317,8 @@ def get_coms_3d(
 def smooth_footprints(
         A: MaybeSparse[np.floating], dims: tuple[int, int], sigma: float, truncate_sigmas=4.,
         nonempty_filter: Optional[onp.Array1D[Union[np.bool_, np.integer]]] = None,
-        bboxes: Optional[list[BorderSpec]] = None) -> sparse.csc_matrix[np.floating]:
+        bboxes: Optional[list[BorderSpec]] = None
+        ) -> tuple[sparse.csc_matrix[np.floating], list[BorderSpec]]:
     """
     Smooth footprints with a Gaussian kernel.
         dims: spatial dimensions of each footprint
@@ -335,10 +326,14 @@ def smooth_footprints(
         truncate_sigmas: how many SDs to truncate the filter at (beyond will be filled with zeros)
         nonempty_filter: list of indices or binary mask to indicate which columns should be processed.
         bboxes: list of BorderSpecs reflecting bounding boxes of nonempty pixels, for efficient filtering.
-            If not None, will be UPDATED with new bounding boxes after smoothing.
+            If not provided, they will first be computed from the footprints.
+    
+    Returns smoothed_footprints, updated_bboxes
     """
     if bboxes is None:
         bboxes = get_bboxes(A, dims=dims, nonempty_filter=nonempty_filter)
+
+    bboxes_new = bboxes.copy()
 
     if nonempty_filter is None:
         nonempty_filter = np.arange(A.shape[1])
@@ -356,8 +351,8 @@ def smooth_footprints(
         c = int(c)
         # efficiently smooth only the nonzero entries
         # update bboxes first to include zeros within the filter's radius
-        bboxes[c] = bboxes[c].decreased(radius)
-        bbox = bboxes[c]
+        bboxes_new[c] = bboxes[c].decreased(radius)
+        bbox = bboxes_new[c]
         bbox_slices = bbox.slices(dims)
         bbox_mask = bbox.flatmask(dims, order='F')
 
@@ -365,7 +360,7 @@ def smooth_footprints(
         fp = comp.reshape(dims, order='F')[bbox_slices].astype(float)
         A_smoothed[c, bbox_mask] = gaussian_filter(fp, sigma, mode='nearest', radius=radius).ravel(order='F')
 
-    return A_smoothed.tocsr().T
+    return A_smoothed.tocsr().T, bboxes_new
     
 
 def shift_footprints(A: MaybeSparse[ST], x_shift: Real, y_shift: Real, dims: tuple[int, int]) -> sparse.csc_matrix[ST]:
@@ -443,9 +438,10 @@ def map_footprints(A: MaybeSparse, xy_remap: RemapOrNull) -> sparse.csc_matrix[n
     return sparse.csc_matrix(sparse.coo_matrix((coo_data, (rows, cols)), shape=A2.shape))
 
 
-def make_spatial_seed_caiman(proj: onp.Array2D[np.floating], seed_params_extra: dict[str, Any]) -> sparse.csc_array[np.bool_]:
+def make_spatial_seed_caiman(
+    proj: onp.Array2D[np.floating], borders: Sequence[BorderSpec],
+    mask_extract_args=cmp.CaimanMaskExtractArgs()) -> sparse.csc_array[np.bool_]:
     """Extract binary spatial seed from projection image and parameters"""
-    borders: list[BorderSpec] = seed_params_extra.pop('borders')
     concat_planes = len(borders)
     
     # get masks from each plane separately
@@ -458,7 +454,7 @@ def make_spatial_seed_caiman(proj: onp.Array2D[np.floating], seed_params_extra: 
     for plane, border in zip(planes, borders):
         center_slices = border.slices(plane.shape)
         plane_center = plane[center_slices]
-        Ain_center, _ = cmcustom.my_extract_binary_masks_from_structural_channel(plane_center, **seed_params_extra)
+        Ain_center, _ = cmcustom.my_extract_binary_masks_from_structural_channel(plane_center, **asdict(mask_extract_args))
         # fix rows to take border into account
         ind_array = np.arange(plane.size, dtype=np.int32).reshape(plane.shape, order='F')
         inds_used = ind_array[center_slices].ravel(order='F')
@@ -469,7 +465,7 @@ def make_spatial_seed_caiman(proj: onp.Array2D[np.floating], seed_params_extra: 
         )
         Ain_planes.append(Ain_plane)
 
-    return sparse.block_diag(Ain_planes, format='csc')  # type: ignore
+    return sparse.block_diag(Ain_planes, format='csc')
 
 
 def make_spatial_seed_from_masks(masks: onp.Array2D[np.integer]) -> sparse.csc_array[np.bool_]:
@@ -486,8 +482,8 @@ def make_spatial_seed_from_masks(masks: onp.Array2D[np.integer]) -> sparse.csc_a
 
 
 def make_spatial_seed(
-    proj: onp.Array2D[np.floating], seed_params: cmp.SeedParams, 
-    seed_params_extra: Optional[dict[str, Any]] = None, default_gSig=5) -> sparse.csc_array[np.bool_]:
+    proj: onp.Array2D[np.floating], seed_params: cmp.SeedParams, borders: Optional[Sequence[BorderSpec]] = None,
+    default_gSig=5) -> sparse.csc_array[np.bool_]:
     """Make seed given projection and seed params"""
     if seed_params.use_cellpose:
         cellparams = seed_params.cellpose_params
@@ -501,17 +497,12 @@ def make_spatial_seed(
         seed = make_spatial_seed_from_masks(masks)
 
     else:  # use my_extract_binary_masks_from_structural_channel
-        if seed_params_extra is None:
-            raise RuntimeError('Cannot compute seed using caiman without seed_params_extra')
+        if borders is None:
+            raise RuntimeError('Cannot compute seed using caiman without borders')
 
-        for extract_param in ('gSig', 'blur_type', 'blur_gSig_multiple', 'min_area_size', 'min_hole_size', 'expand_method', 'selem'):
-            seed_params_extra[extract_param] = getattr(seed_params, extract_param)
+        mask_extract_args = seed_params.to_caiman_mask_extract_args(default_gSig=default_gSig)
 
-        # fill in default value of gSig
-        if seed_params_extra['gSig'] is None:
-            seed_params_extra['gSig'] = default_gSig
-
-        seed = make_spatial_seed_caiman(proj, seed_params_extra)
+        seed = make_spatial_seed_caiman(proj, borders, mask_extract_args)
     return seed
 
 
@@ -534,7 +525,7 @@ class FootprintsPerPlane:
         should be sufficient to avoid changing the original.
     """
     dims: tuple[int, int]  # Y, X dimensions of each plane
-    data: sparse.csc_matrix  # pixels (flattened in F-order) x cells
+    data: sparse.csc_matrix  # pixels (flattened in F-order) x cells, should have no explicit zeros
     z_positions: onp.Array1D[np.floating]  # Z position of each plane (um)
     n_pixels_per_plane: onp.Array2D[np.integer]  # n_planes x n_rois matrix of # of pixels for each ROI in each plane
     bboxes: list[list[BorderSpec]]  # bboxes of nonempty pixels for each cell in each plane
@@ -592,6 +583,7 @@ class FootprintsPerPlane:
         n_cells = footprints.shape[1]
 
         footprints = normalize_footprints(footprints)
+        footprints.eliminate_zeros()
 
         z_positions = sessinfo.get_relative_depths() + session_z_offset_um
         n_planes = z_positions.size
@@ -641,16 +633,23 @@ class FootprintsPerPlane:
 
 
     def recalc_nonempty(self):
-        # count pixels in bins of rows and for each component using indptr
+        """
+        Count pixels in bins of rows and for each component using indptr.
+        Relies on self.data not containing explicit zeros.
+        """
         plane_bins = np.arange(0, self.plane_pix * self.n_planes + 1, self.plane_pix)  # include endpoint
         comp_bins = self.data.indptr
         n_per_plane, _ = np.histogramdd((self.data.indices, np.arange(self.data.nnz)), bins=(plane_bins, comp_bins))
         self.n_pixels_per_plane = n_per_plane.astype(int)
 
     def recalc_bboxes(self):
+        """
+        Recalculate bounding boxes of each cell within each plane.
+        Relies on self.data not containing explicit zeros.
+        """
         self.bboxes = []
         for plane_fp, nonempty in zip(self.planes, self.nonempty):
-            self.bboxes.append(get_bboxes(plane_fp, dims=self.dims, nonempty_filter=nonempty))
+            self.bboxes.append(get_bboxes(plane_fp, dims=self.dims, nonempty_filter=nonempty, assume_no_explicit_zeros=True))
 
     # transformations:
 
@@ -681,10 +680,18 @@ class FootprintsPerPlane:
         if self.footprint_type != 'binary':
             logging.warning('Smoothing footprints that are not of type "binary"')
 
-        self.data = sparse.vstack([
-            smooth_footprints(A, self.dims, sigma, nonempty_filter=nonempty, bboxes=bboxes, **smooth_kwargs)
-            for A, nonempty, bboxes in zip(self.planes, self.nonempty, self.bboxes)
-        ], format="csc")
+        smoothed_fps: list[sparse.csc_matrix] = []
+        new_bboxes: list[list[BorderSpec]] = []
+
+        for A, nonempty, bboxes in zip(self.planes, self.nonempty, self.bboxes):
+            plane_smoothed_fps, plane_new_bboxes = smooth_footprints(
+                A, self.dims, sigma, nonempty_filter=nonempty, bboxes=bboxes, **smooth_kwargs)
+            
+            smoothed_fps.append(plane_smoothed_fps)
+            new_bboxes.append(plane_new_bboxes)
+            
+        self.data = sparse.vstack(smoothed_fps, format="csc")
+        self.bboxes = new_bboxes
 
         if self.footprint_type == 'binary':
             self.footprint_type = 'likelihood'
@@ -732,6 +739,9 @@ class FootprintsPerPlane:
                 for A, x_map_plane, y_map_plane in zip(self.planes, x_remaps, y_remaps)
             ], format="csc")
 
+        else:
+            raise ValueError('Remap matrices do not match expected shape for either flat or planewise mapping')
+
         self.space_of_session = to_sess
 
         # recompute nonemepty and bboxes relative to new space
@@ -764,7 +774,7 @@ class FootprintsPerPlane:
 
         proj_slices = bbox.slices(self.dims)
         thumbnail_slices = bbox_dest.slices((size, size))
-        windowed_planes = [proj[proj_slices] for proj in plane_projections]
+        windowed_planes = [proj[proj_slices] for i, proj in enumerate(plane_projections) if use_planes[i]]
 
         if weighted:
             # weigh by number of pixels in each plane
@@ -827,8 +837,7 @@ def maxproj_per_cell(footprints: Sequence[FootprintsPerPlane], matchings: Sequen
         return maxproj
 
     if cached:
-        make_max_projection = cache(make_max_projection)
-
+        return cache(make_max_projection)
     return make_max_projection
 
 
@@ -918,8 +927,7 @@ def footprint_interpolator_per_cell(
             return interpolator_fn(all_footprints, zs, **asdict(interp_settings))
 
     if cached:
-        likelihood_map_interpolator = cache(likelihood_map_interpolator)
-
+        return cache(likelihood_map_interpolator), borders_exp
     return likelihood_map_interpolator, borders_exp
 
 
@@ -1073,12 +1081,12 @@ def make_smoothing_spline_footprint_interpolator(
 
     def interpolator(z: float) -> np.ndarray:
         output_vals = np.zeros(n_pixels)
-        if z > min_data_z and z < max_data_z:
+        if z >= min_data_z and z <= max_data_z:
             output_vals[inds_to_interp] = interpolant(z)
-        elif z > min_z and z <= min_data_z:
+        elif z >= min_z and z < min_data_z:
             minvals = interpolant(min_data_z)
             output_vals[inds_to_interp] = minvals * (z - min_z) / z_border
-        elif z < max_z and z >= max_data_z:
+        elif z <= max_z and z > max_data_z:
             maxvals = interpolant(max_data_z)
             output_vals[inds_to_interp] = maxvals * (max_z - z) / z_border
         return np.clip(output_vals, min_val, max_val).reshape(pixel_shape)

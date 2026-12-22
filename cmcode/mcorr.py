@@ -2,7 +2,7 @@
 Motion correction utilities
 """
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, field, asdict, replace
 from functools import cached_property
 import logging
@@ -12,8 +12,7 @@ from pathlib import Path
 import re
 import tempfile
 import tifffile
-from typing import Optional, Union, ParamSpec, Any
-from typing_extensions import Self
+from typing import Optional, Union, ParamSpec, Any, Self
 
 import caiman as cm
 from caiman.base.movies import get_file_size
@@ -36,20 +35,30 @@ from cmcode.util import paths
 from cmcode.util.image import BorderSpec
 from cmcode.util.types import NoMatchingResultError, Array4D
 
+P = ParamSpec('P')
+
 
 @dataclass(frozen=True)
 class PlaneMcorrResult:
     """Shifts and borders from running mcorr on a single plane. Shifts *must* be corrected for any stride that was applied."""
-    mmap_path: str                     # path to corrected movie
-    shifts_rig: onp.Array2D            # rigid shifts of shape ({Y, X, [Z]}, frames)
-    shifts_els: Optional[onp.Array3D]  # nonrigid shifts, if using, of shape ({Y, X, [Z]}, frames, patches)
-    border_to_0: int                   # max border on any side
-    border_asym: BorderSpec            # max border on each side
+    mmap_path: str                         # path to corrected movie
+    shifts_rig: onp.Array2D                # rigid offsets of shape ({Y, X, [Z]}, frames)  (location of each frame relative to template/mean)
+    shifts_els: Optional[onp.Array3D]      # nonrigid offsets, if using, of shape ({Y, X, [Z]}, frames, patches)
+    border_to_0: int                       # max border on any side
+    border_asym: BorderSpec                # max border on each side
+    _caiman_shifts_saved_as_offsets: bool = True # flag which will be false or missing for older results saved in inconsistent format
+
+    def __setstate__(self, state):
+        """Deal with older shifts when unpickling (even though this class typically shouldn't be pickled)"""
+        if '_caiman_shifts_saved_as_offsets' not in state:
+            state['_caiman_shifts_saved_as_offsets'] = False
+        self.__dict__.update(state)
 
     def save(self, npz_path, **additional_fields):
         np.savez(
             npz_path, allow_pickle=True, shifts_rig=self.shifts_rig, shifts_els=np.asarray(self.shifts_els),
             border_to_0=self.border_to_0, border_asym=np.asarray(self.border_asym),
+            _caiman_shifts_saved_as_offsets=np.array(self._caiman_shifts_saved_as_offsets),
             **{name: np.asarray(val) for name, val in additional_fields.items()})
 
 
@@ -63,7 +72,7 @@ class MCResult(paths.CustomPathMappable):
     mmap_file_transposed: Optional[str] = field(default=None, repr=False)  # deprecated, keep for unpickling
 
     # cache for plane results to lazy load other fields
-    _loaded_results: list[Optional[PlaneMcorrResult]] = field(default_factory=lambda: [], repr=False)
+    _loaded_results: list[Optional[PlaneMcorrResult]] = field(default_factory=list, repr=False)
 
 
     def __post_init__(self):
@@ -82,9 +91,9 @@ class MCResult(paths.CustomPathMappable):
         state = self.__dict__.copy()
         keys = list(state.keys())
         for key in keys:
-            if key in ('_loaded_results', 'piecewise_info'):
-                del state[key]
-            elif hasattr(type(self), key) and isinstance(getattr(type(self), key), cached_property):
+            if key in ('_loaded_results', 'piecewise_info') or (
+                hasattr(type(self), key) and isinstance(getattr(type(self), key), cached_property)
+            ):
                 del state[key]
         return state
 
@@ -92,6 +101,7 @@ class MCResult(paths.CustomPathMappable):
         """Deal with old versions of MCResult when unpickling"""       
         if 'shifts' in state:
             logging.debug('Converting old version of MCResult object')
+            # don't negate shifts yet, this happens below
             if len(state['shifts']) == 0 or state['shifts'][0].ndim == 2:
                 # rigid
                 state['shifts_rig'] = state['shifts']
@@ -110,21 +120,29 @@ class MCResult(paths.CustomPathMappable):
                 state['shifts_els'] = [pw_info.shifts_els for pw_info in state['piecewise_info']]
             del state['piecewise_info']
 
+        is_suite2p = state.get('suite2p_reg_params', None) is not None
+
         if all(f in state for f in ('shifts_rig', 'shifts_els', 'border_to_0')):
             # use to initialize _loaded_results
-            if 'border_asym' not in state:
-                # infer
-                if state['shifts_els'] is None:
-                    state['border_asym'] = [compute_border_asym(shifts) for shifts in state['shifts_rig']]
-                else:
-                    state['border_asym'] = [compute_border_asym(shifts) for shifts in state['shifts_els']]
-            
-            shifts_els = [None] * len(state['mmap_files']) if state['shifts_els'] is None else state['shifts_els']
+
+            # negate caiman shifts for new (fixed) convention of always storing offsets
+            shifts_rig = [sh if is_suite2p else -sh for sh in state['shifts_rig']]
+            if state['shifts_els'] is None:
+                shifts_els = [None] * len(state['mmap_files'])
+                shifts_for_border = shifts_rig
+            else:
+                shifts_els = [sh if is_suite2p else -sh for sh in state['shifts_els']]
+                shifts_for_border = shifts_els
+
+            # border_asym has always been incorrect (before Dec 2026) for non-suite2p results, so recompute
+            if not is_suite2p or 'border_asym' not in state:
+                # infer from shifts
+                state['border_asym'] = [compute_border_asym(plane_shifts) for plane_shifts in shifts_for_border]
             
             state['_loaded_results'] = [
                 PlaneMcorrResult(
-                    mmap_path=path, shifts_rig=rig, shifts_els=els, border_asym=border, border_to_0=state['border_to_0']
-                ) for path, rig, els, border in zip(state['mmap_files'], state['shifts_rig'], shifts_els, state['border_asym'])
+                    mmap_path=path, shifts_rig=rig, shifts_els=els, border_asym=border, border_to_0=state['border_to_0'],
+                ) for path, rig, els, border in zip(state['mmap_files'], shifts_rig, shifts_els, state['border_asym'])
             ]
         else:
             state['_loaded_results'] = [None] * len(state['mmap_files'])
@@ -158,38 +176,66 @@ class MCResult(paths.CustomPathMappable):
     def is_piecewise(self) -> bool:
         return self.shifts_els is not None
 
+    @property
+    def loaded_results(self) -> Generator[Optional[PlaneMcorrResult]]:
+        # Get loaded results, checking along the way that they are of the correct sign
+        for i, res in enumerate(self._loaded_results):
+            if not self.used_suite2p and res is not None and not res._caiman_shifts_saved_as_offsets:
+                fixed_rig = -res.shifts_rig
+                fixed_els = -res.shifts_els if res.shifts_els is not None else None
+                fixed_border = compute_border_asym(fixed_els if fixed_els is not None else fixed_rig)
+                res = replace(
+                    res, shifts_rig=fixed_rig, shifts_els=fixed_els, border_asym=fixed_border, _caiman_shifts_saved_as_offsets=True)
+                self._loaded_results[i] = res
+            yield res
+
+
     @cached_property
     def shifts_rig(self) -> list[onp.Array2D]:
-        """shifts from rigid step - (dims, frames) for each plane"""
+        """
+        shifts from rigid step - (dims, frames) for each plane
+        This should now always be the offset of each *original* frame relative to mean/template.
+        """
         shifts: list[onp.Array2D] = []
-        for loaded_res, info_file in zip(self._loaded_results, self.info_files):
+        for loaded_res, info_file in zip(self.loaded_results, self.info_files):
             if loaded_res is not None:
                 shifts.append(loaded_res.shifts_rig)
             else:
                 with np.load(info_file, allow_pickle=True) as info:
-                    shifts.append(info['shifts_rig'])
+                    # determine whether we need to fix caiman shifts
+                    negate = not self.used_suite2p and not info.get('_caiman_shifts_saved_as_offsets')
+                    shifts.append(-info['shifts_rig'] if negate else info['shifts_rig'])
         return shifts
 
     @cached_property
     def shifts_els(self) -> Optional[list[onp.Array3D]]:
-        """shifts *including* nonrigid - (dims, frames, patches) for each plane"""
+        """
+        shifts *including* nonrigid - (dims, frames, patches) for each plane
+        This should now always be the offset of each *original* frame relative to mean/template.
+        """
         shifts: Optional[list[onp.Array3D]] = None
 
-        for i, (loaded_res, info_file) in enumerate(zip(self._loaded_results, self.info_files)):
+        for i, (loaded_res, info_file) in enumerate(zip(self.loaded_results, self.info_files)):
             if loaded_res is not None:
                 this_shifts = loaded_res.shifts_els
             else:
                 with np.load(info_file, allow_pickle=True) as info:
+                    # determine whether we need to fix caiman shifts
+                    negate = not self.used_suite2p and not info.get('_caiman_shifts_saved_as_offsets')
+                    this_shifts: Optional[onp.Array3D] = None
+
                     if 'shifts_els' in info:
                         this_shifts = info['shifts_els']
                         if this_shifts.ndim == 0:
                             this_shifts = this_shifts.item()
+                        if negate and this_shifts is not None:
+                            this_shifts = -this_shifts
+
                     elif 'piecewise_info' in info:
                         logging.warning('PiecewiseMCInfo will be removed soon, making this field un-unpicklable')
                         piecewise_info: Optional[PiecewiseMCInfo] = info['piecewise_info'].item()
-                        this_shifts = piecewise_info.shifts_els if piecewise_info is not None else None
-                    else:
-                        this_shifts = None
+                        if piecewise_info is not None:
+                            this_shifts = -piecewise_info.shifts_els if negate else piecewise_info.shifts_els
 
             if i == 0 and this_shifts is not None:
                 shifts = []
@@ -205,7 +251,7 @@ class MCResult(paths.CustomPathMappable):
     def border_to_0(self) -> int:
         """Integer maximal border among all dimensions/planes"""
         max_border: int = 0
-        for loaded_res, info_file in zip(self._loaded_results, self.info_files):
+        for loaded_res, info_file in zip(self.loaded_results, self.info_files):
             if loaded_res is not None:
                 max_border = max(max_border, loaded_res.border_to_0)
             else:
@@ -217,12 +263,15 @@ class MCResult(paths.CustomPathMappable):
     def border_asym(self) -> list[BorderSpec]:
         """Border on each side, if known"""
         borders: list[BorderSpec] = []
-        for kplane, (loaded_res, info_file) in enumerate(zip(self._loaded_results, self.info_files)):
+        for kplane, (loaded_res, info_file) in enumerate(zip(self.loaded_results, self.info_files)):
             if loaded_res is not None:
                 borders.append(loaded_res.border_asym)
             else:
                 with np.load(info_file, allow_pickle=True) as info:
-                    if 'border_asym' in info:
+                    # border_asym had always been incorrect for caiman results
+                    recompute = not self.used_suite2p and not info.get('_caiman_shifts_saved_as_offsets')
+
+                    if not recompute and 'border_asym' in info:
                         borders.append(info['border_asym'].item())
                     else:
                         # use strict borders computed from shifts
@@ -313,11 +362,10 @@ class MCResult(paths.CustomPathMappable):
             shifts_rig=self.shifts_rig[plane],
             shifts_els=self.shifts_els[plane] if self.shifts_els else None,
             border_to_0=self.border_asym[plane].ceil_scalar(),
-            border_asym=self.border_asym[plane]
+            border_asym=self.border_asym[plane],
         )
 
 
-    P = ParamSpec('P')
     def apply_path_mapper(self, path_mapper: paths.PathMapper[P], *args: P.args, **kwargs: P.kwargs) -> Self:
         """Implements CustomPathMappable by normalizing paths to memmap files"""
         return replace(self, mmap_files=tuple(path_mapper(list(self.mmap_files), *args, **kwargs)))
@@ -366,12 +414,13 @@ class MCResult(paths.CustomPathMappable):
                     shifts_els[kdim] /= inds.step
 
         # assign results from motion correction
-        mcorr_obj.shifts_rig = list(shifts_rig.T)
+        # now negate to convert offsets to shifts
+        mcorr_obj.shifts_rig = list(-shifts_rig.T)
         if shifts_els is not None:
-            mcorr_obj.x_shifts_els = list(shifts_els[0])
-            mcorr_obj.y_shifts_els = list(shifts_els[1])
+            mcorr_obj.x_shifts_els = list(-shifts_els[0])
+            mcorr_obj.y_shifts_els = list(-shifts_els[1])
             if self.motion_params.is3D:
-                mcorr_obj.z_shifts_els = list(shifts_els[2])
+                mcorr_obj.z_shifts_els = list(-shifts_els[2])
 
         return mcorr_obj
 
@@ -396,19 +445,19 @@ class MCResult(paths.CustomPathMappable):
         mov_center = mov[(slice(None),) + slices]
 
         if torch.cuda.is_available():
-            device = torch.device('cuda')  # type: ignore
+            device = torch.device('cuda')
         else:
-            device = torch.device('cpu')  # type: ignore
+            device = torch.device('cpu')
         
         return get_pc_metrics(mov_center, device=device)[:2]
 
 
-def _build_motion_correct_basename(filepath: str, is_piecewise=True, with_dt=False) -> str:
+def _build_motion_correct_basename(base_path: str, is_piecewise=True, with_dt=False) -> str:
     """
-    Determine correct motion correction base name for given input file path (without the dims, T, order parts)
+    Determine correct motion correction base name for given base file path (without the dims, T, order parts)
     If with_dt is true, returns a template for a filename with a timestamp (see paths.make_timestamped_filename)
     """
-    file_path = Path(filepath)
+    file_path = Path(base_path)
     base_name = file_path.stem
     if with_dt:
         base_name += '_%dt'
@@ -418,14 +467,17 @@ def _build_motion_correct_basename(filepath: str, is_piecewise=True, with_dt=Fal
         base_name += '_rig_'
     return str(file_path.parent.parent / 'mcorr' / base_name)
 
-def _build_motion_correct_path(filepath: str, is_piecewise=True, with_dt=False) -> Path:
+def _build_motion_correct_path(base_path: str, input_path: Optional[str] = None, is_piecewise=True, with_dt=False) -> Path:
     """
     Determine what caiman will save the motion-corrected movie as (to find if previously calculated)
     If with_dt is true, returns a template for a filename with a timestamp (see paths.make_timestamped_filename)
+    The dimensions must be read from an existing file at input_path (base_path by default, but a different one can be specified)
     """
-    base_name = _build_motion_correct_basename(filepath, is_piecewise=is_piecewise, with_dt=with_dt)
+    base_name = _build_motion_correct_basename(base_path, is_piecewise=is_piecewise, with_dt=with_dt)
 
-    dims, T = get_file_size(filepath)
+    if input_path is None:
+        input_path = base_path
+    dims, T = get_file_size(input_path)
     assert isinstance(T, int), 'T should be int when taking file size of one movie'
 
     fname_tot = memmap_frames_filename(base_name, dims, T, order='F')
@@ -442,7 +494,7 @@ def set_output_location(output_path: Union[str, Path]) -> Generator[None, None, 
     if not os.path.exists(mcorr_dir):
         os.makedirs(mcorr_dir, exist_ok=True)
 
-    prev_temp_dir = os.environ['CAIMAN_TEMP'] if 'CAIMAN_TEMP' in os.environ else None
+    prev_temp_dir = os.environ.get('CAIMAN_TEMP', None)
     try:
         os.environ['CAIMAN_TEMP'] = mcorr_dir
         yield
@@ -455,7 +507,7 @@ def set_output_location(output_path: Union[str, Path]) -> Generator[None, None, 
 
 def compute_border_asym(shifts: np.ndarray) -> BorderSpec:
     """
-    Given shifts array with dimension along the first axis, compute asymmetric border
+    Given shifts (offsets of original) with dimension along the first axis, compute asymmetric border
     (max border on each side).
     """
     max_top = max(0, np.max(-shifts[0]))
@@ -549,25 +601,26 @@ def motion_correct_file(
 def motion_correct_file_caiman(tif_file: str, motion_params: MotionParams, dview: Optional[Cluster] = None) -> PlaneMcorrResult:
     """Runs motion correction on the given file (does not attempt to load)"""
     # First, make a link to the tif_file with the current date, so that the mmap file will have it too
-    with paths.linked_timestamped_path(tif_file) as tif_file_link:
-        # Get path to output file we want to be created in the mcorr folder
-        expected_file = _build_motion_correct_path(tif_file_link, is_piecewise=motion_params.pw_rigid)
+    tif_file_w_dt = paths.add_timestamp_to_path(tif_file)
+    # Get path to output file we want to be created in the mcorr folder
+    output_path = _build_motion_correct_path(tif_file_w_dt, input_path=tif_file, is_piecewise=motion_params.pw_rigid)
 
-        # whether to first fit to subwindow and then apply to whole movie
-        with set_output_location(expected_file):
-            mcorr_obj = MotionCorrect(tif_file_link, **motion_params, dview=dview)
-            # if we have indices, first compute using indices, then apply to the original movie.
-            if any(s != slice(None) for s in motion_params.indices):
-                mcorr_obj.motion_correct(save_movie=False)
-                actual_file = apply_mcorr_to_file_caiman(tif_file_link, mcorr_obj)
-                if expected_file != actual_file:
-                    logging.debug(f'apply_mcorr_to_file expected to save to {expected_file}, but saved to {actual_file} instead')
-            else:
-                mcorr_obj.motion_correct(save_movie=True)
-                actual_file = expected_file
+    with paths.linked_path(tif_file, tif_file_w_dt), set_output_location(output_path):
+        mcorr_obj = MotionCorrect(tif_file_w_dt, **motion_params, dview=dview)
+        # if we have indices, first compute using indices, then apply to the original movie.
+        if any(s != slice(None) for s in motion_params.indices):
+            mcorr_obj.motion_correct(save_movie=False)
+            output_path = apply_mcorr_to_file_caiman(tif_file, mcorr_obj)
+        else:
+            mcorr_obj.motion_correct(save_movie=True)
+            actual_file = Path(mcorr_obj.mmap_file[0])
 
-    # extract shifts
-    shifts_rig = np.array(mcorr_obj.shifts_rig).T  # transpose to dims x frames
+            if output_path != actual_file:
+                logging.warning(f'apply_mcorr_to_file expected to save to {output_path}, but saved to {actual_file} instead')
+                output_path = actual_file
+
+    # extract shifts (now negate to convert to offsets)
+    shifts_rig = -np.array(mcorr_obj.shifts_rig).T  # transpose to dims x frames
     if motion_params.pw_rigid:
         # note: x_shifts_els and y_shifts_els are swapped!!
         y_shifts = mcorr_obj.x_shifts_els
@@ -575,7 +628,7 @@ def motion_correct_file_caiman(tif_file: str, motion_params: MotionParams, dview
         shifts = [y_shifts, x_shifts]
         if hasattr(mcorr_obj, 'z_shifts_els'):
             shifts.append(mcorr_obj.z_shifts_els)
-        shifts_els = np.array(shifts)
+        shifts_els = -np.array(shifts)
     else:
         shifts_els = None
 
@@ -590,11 +643,11 @@ def motion_correct_file_caiman(tif_file: str, motion_params: MotionParams, dview
     border_to_0 = border_asym.ceil_scalar()
 
     result = PlaneMcorrResult(
-        mmap_path=str(expected_file), shifts_rig=shifts_rig, shifts_els=shifts_els,
+        mmap_path=str(output_path), shifts_rig=shifts_rig, shifts_els=shifts_els,
         border_to_0=border_to_0, border_asym=border_asym
     )
 
-    info_file = actual_file.parent / (actual_file.stem + '.npz')
+    info_file = output_path.parent / (output_path.stem + '.npz')
     result.save(info_file, mcorr_obj=mcorr_obj) # this is complicated, save the original MotionCorrect object just in case
 
     return result
@@ -616,9 +669,14 @@ def motion_correct_file_suite2p(tif_file: str, reg_params: cmp.Suite2pRegistrati
     _, ny_cropped, nx_cropped = f_raw.shape
 
     # get filename of output mmap
-    with paths.linked_timestamped_path(tif_file) as input_file_plus_dt:
-        output_path = _build_motion_correct_path(input_file_plus_dt, is_piecewise=reg_params.nonrigid)
+    tif_file_w_dt = paths.add_timestamp_to_path(tif_file)
+    output_path = _build_motion_correct_path(tif_file_w_dt, input_path=tif_file, is_piecewise=reg_params.nonrigid)
     
+    # make mcorr dir if it doesn't already exist
+    mcorr_dir = os.path.split(output_path)[0]
+    if not os.path.exists(mcorr_dir):
+        os.makedirs(mcorr_dir, exist_ok=True)
+
     # make mmap to hold output data
     # if we are using subindices, we will have to recompute this afterwards, but we still need a
     # place to hold corrected data during registration_wrapper (e.g, if two_step_registration is used)
@@ -627,7 +685,9 @@ def motion_correct_file_suite2p(tif_file: str, reg_params: cmp.Suite2pRegistrati
     f_reg = output_mmap.T.reshape((T, ny, nx), order='F')
     f_reg = f_reg[(slice(None),) + indices]
 
-    res = suite2p.registration_wrapper(f_reg, f_raw, settings=reg_settings)
+    # use CUDA if available
+    device = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
+    res = suite2p.registration_wrapper(f_reg, f_raw, settings=reg_settings, device=device)
     output_mmap.flush()
     del output_mmap, f_reg
 
@@ -680,8 +740,8 @@ def motion_correct_file_suite2p(tif_file: str, reg_params: cmp.Suite2pRegistrati
 
 def apply_mcorr_to_file_caiman(input_file: str, mcorr_obj: MotionCorrect) -> Path:
     """Apply shifts from a MotionCorrect object to the given input file (returns output filename)"""
-    tif_path_with_timestamp = paths.add_timestamp_to_path(input_file)
-    basename = _build_motion_correct_basename(tif_path_with_timestamp, is_piecewise=mcorr_obj.pw_rigid)
+    input_file_w_dt = paths.add_timestamp_to_path(input_file)
+    basename = _build_motion_correct_basename(input_file_w_dt, is_piecewise=mcorr_obj.pw_rigid)
 
     saved_file = mcorr_obj.apply_shifts_movie(
         input_file, save_memmap=True, save_base_name=basename, remove_min=False)
@@ -709,10 +769,8 @@ def apply_mcorr_to_file_suite2p(
     # make the output path if necessary
     if output_path is None:
         is_piecewise = reg_params.nonrigid if reg_params is not None else motion_params.pw_rigid
-        with paths.linked_timestamped_path(input_file) as input_file_plus_dt:
-            output_path = _build_motion_correct_path(input_file_plus_dt, is_piecewise=is_piecewise)
-    else:
-        output_path = Path(output_path)
+        input_file_w_dt = paths.add_timestamp_to_path(input_file)
+        output_path = _build_motion_correct_path(input_file_w_dt, input_path=input_file, is_piecewise=is_piecewise)
     
     # make mmap to hold output data
     output_mmap, _, _ = cm.load_memmap(str(output_path), mode='w+')  # pixels x time
@@ -736,11 +794,12 @@ def apply_mcorr_to_file_suite2p(
         yoff1 = (result.shifts_els[0] - result.shifts_rig[0][:, np.newaxis]).astype(np.float32)
         xoff1 = (result.shifts_els[1] - result.shifts_rig[1][:, np.newaxis]).astype(np.float32)
     
+    device = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
     s2p_register.shift_frames_and_write(
         f_raw, f_reg, yoff=result.shifts_rig[0], xoff=result.shifts_rig[1],
-        yoff1=yoff1, xoff1=xoff1, blocks=blocks)
+        yoff1=yoff1, xoff1=xoff1, blocks=blocks, device=device)
 
-    return output_path
+    return Path(output_path)
 
 
 def get_suite2p_blocks_for_full_movie(
@@ -761,8 +820,8 @@ def get_suite2p_blocks_for_full_movie(
 
     # adjust to be relative to full movie
     block_size = (
-        block_size_reg[0] * (indices[0].step if indices[0].step else 1),
-        block_size_reg[1] * (indices[1].step if indices[1].step else 1)
+        block_size_reg[0] * (indices[0].step or 1),
+        block_size_reg[1] * (indices[1].step or 1)
     )
 
     yblocks = [np.array([yinds_reg[yblock[0]], yinds_reg[yblock[1]-1]+1]) for yblock in yblocks_reg]
@@ -835,7 +894,7 @@ def get_transposed_mmap_name(orig_mmap_names: Sequence[str], trans_params: cmp.T
         if trans_params.bg_filter_size != 20:  # only relevant if background-remove step is on
             extra_param_strings.append(f'filtersize{trans_params.bg_filter_size}')
         
-        if trans_params.bg_mean_scale != 1.:
+        if trans_params.bg_mean_scale != 1:
             extra_param_strings.append(f'scale{trans_params.bg_mean_scale:g}')
 
     if len(extra_param_strings) > 0:
@@ -856,7 +915,7 @@ def blur_forder_movie(input_mmap_path: str, output_mmap_path: str, ksize: int):
         return
 
     input_mov: cm.movie = cm.load(input_mmap_path)
-    T, *dims = input_mov.shape  # type: ignore
+    T, *dims = input_mov.shape
     n_pix = int(np.prod(dims))
 
     # create output file
@@ -880,19 +939,22 @@ def blurred_movies(input_mmap_files: Sequence[str], ksize=1) -> Generator[Sequen
     if ksize == 1:
         yield input_mmap_files
     else:
-        output_paths: list[str] = []
-        for input_path in input_mmap_files:
-            logging.info(f'Using Gaussian blur of size {ksize}')
-            file = tempfile.NamedTemporaryFile(suffix='.mmap', delete=False)
-            output_path = file.name
-            output_paths.append(output_path)
-            file.close()
-            blur_forder_movie(input_path, output_path, ksize=ksize)
+        logging.info(f'Using Gaussian blur of size {ksize}')
+        with ExitStack() as stack:
+            output_paths: list[str] = []
+
+            for input_path in input_mmap_files:
+                # get suffix including file metadata
+                suffix = re.search(r'_d1_[^/\\]*\.mmap$', input_path)
+                assert suffix is not None, "mmap path does not match expected format"
+
+                file = stack.enter_context(tempfile.NamedTemporaryFile(suffix=suffix[0], delete_on_close=False))
+                output_path = file.name
+                output_paths.append(output_path)
+                file.close()
+                blur_forder_movie(input_path, output_path, ksize=ksize)
         
-        yield output_paths
-        # on exit, delete each file
-        for path in output_paths:
-            os.remove(path)         
+            yield output_paths      
 
 
 def get_background_estimate(
@@ -991,15 +1053,16 @@ def do_or_load_transpose(
     """
     if load is not False:   # try to load existing results
         expected_file = get_transposed_mmap_name(mc_result.mmap_files, params.transposition)
-        params_file = paths.params_file_for_result(expected_file)
-        try:
-            loaded_params = cmp.UpToTransposeParamStruct.read_from_file(params_file)
-            if loaded_params.do_params_match(params, metadata=metadata, stage=cmp.AnalysisStage.TRANSPOSE):
-                if load is None:  # only log if we were unsure whether to load
-                    logging.info('Using existing transposed file: ' + expected_file)
-                return expected_file
-        except FileNotFoundError:
-            pass
+        if os.path.exists(expected_file):
+            params_file = paths.params_file_for_result(expected_file)
+            try:
+                loaded_params = cmp.UpToTransposeParamStruct.read_from_file(params_file)
+                if loaded_params.do_params_match(params, metadata=metadata, stage=cmp.AnalysisStage.TRANSPOSE):
+                    if load is None:  # only log if we were unsure whether to load
+                        logging.info('Using existing transposed file: ' + expected_file)
+                    return expected_file
+            except FileNotFoundError:
+                pass
         
     if load is True:
         raise NoMatchingResultError('Cannot find matching transposed file.')

@@ -4,7 +4,8 @@ import logging
 from multiprocessing.pool import Pool
 from collections import namedtuple
 from concurrent.futures import ProcessPoolExecutor, BrokenExecutor
-from typing import Optional, Union, Callable, Iterable, TypeVar, Generic, Sequence
+from typing import Optional, Union, TypeVar, Generic
+from collections.abc import Callable, Iterable, Sequence
 
 from caiman.cluster import stop_server, setup_cluster
 from ipyparallel import DirectView, Client
@@ -65,7 +66,7 @@ DViewType = Union[None, DirectView, Pool, FuturesDviewAdapter]
 
 class ClusterInfo:
     """Information about a parallel (or single) processing environment"""
-    def __init__(self, cluster_obj: Union[None, Client, Pool, FuturesDviewAdapter], ncores: int = 1, ipp_info: Optional[IppClusterInfo] = None):
+    def __init__(self, cluster_obj: Union[Client, Pool, FuturesDviewAdapter, None], ncores: int = 1, ipp_info: Optional[IppClusterInfo] = None):
         self._cluster_obj = cluster_obj
         self._ncores = ncores
         self.ipp_info = ipp_info
@@ -145,7 +146,7 @@ class Cluster:
             cluster_info = ClusterInfo(client, ipp_info=ipp_cluster_info)
         else:
             if threaded or host_specs is not None:
-                raise Exception('Requested cluster features only supported on ipyparallel')
+                raise RuntimeError('Requested cluster features only supported on ipyparallel')
             n_local_cores = host_info.get_localhost_info().n_cores
             n_procs = n_local_cores - n_cores_to_exclude
 

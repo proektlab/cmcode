@@ -3,13 +3,12 @@ import os
 from socket import gethostname
 import subprocess
 
-import mesmerize_core as mc
 from cmcode import caiman_analysis as cma, gridsearch_analysis
 from cmcode.remote.host_info import get_cpu_limits
 from cmcode.util.paths import normalize_path, get_network_hosts
 
 # test whether this computer has slurm
-if os.name != 'nt' and subprocess.run(['which', 'sbatch'], stdout=subprocess.DEVNULL).returncode == 0:
+if os.name != 'nt' and subprocess.run(['which', 'sbatch'], stdout=subprocess.DEVNULL, check=False).returncode == 0:
     backend = 'slurm'
 else:
     backend = 'local'

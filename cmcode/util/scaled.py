@@ -1,23 +1,28 @@
-from typing import Union, Sequence, Literal, Optional, Type, Iterable, Hashable, Mapping
+from collections.abc import Sequence, Iterable, Hashable, Mapping
+from typing import Union, Literal, Optional, overload
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
-from pandas.core.dtypes.dtypes import NumpyEADtype
+from pandas._typing import Dtype
+from pandas.api.extensions import ExtensionDtype, register_extension_dtype, no_default
 from pandas.arrays import NumpyExtensionArray
+from pandas.core.dtypes.dtypes import NumpyEADtype
+
+type Type[T] = type[T]  # stupid, we need this because of an overridden property called "type" below
 
 
 class ScaledArray(NumpyExtensionArray):
     """Extension of the existing pandas Numpy array type that can have a ScaledOffset type"""
     def __init__(self, values: Union[np.ndarray, NumpyExtensionArray],
-                 dtype: 'Optional[ScaledOffsetDtype]' = None, copy=False):
+                 dtype: Optional[Dtype] = None, copy=False):
         if not isinstance(values, np.ndarray) and hasattr(values, '_ndarray'):
             values = values._ndarray
             
         super().__init__(values, copy=copy)
-        self._dist_type = dtype if dtype is not None else None
+        self._dist_type = dtype if isinstance(dtype, ScaledOffsetDtype) else None
 
     @property
-    def dtype(self) -> 'Union[NumpyEADtype, ScaledOffsetDtype]':
+    def dtype(self) -> 'Union[NumpyEADtype, ScaledOffsetDtype]':  # ty: ignore[incompatible-property-override]
         if self._dist_type is not None:
             return self._dist_type
         else:
@@ -25,55 +30,57 @@ class ScaledArray(NumpyExtensionArray):
 
     # override methods that use cls or type(self) without dtype
     @classmethod
-    def _from_sequence(cls, scalars: Sequence, *, dtype: 'Optional[ScaledOffsetDtype]'=None, copy=False):
+    def _from_sequence(cls, scalars: Sequence, *, dtype: Optional[Dtype] = None, copy=False):
         if dtype is None:
             raise ValueError('Cannot assume dtype for ScaledArray')
-        array = super()._from_sequence(scalars, dtype=dtype.sub_dtype, copy=copy)
+        
+        array = super()._from_sequence(scalars, dtype=dtype, copy=copy)
         return cls(array, dtype=dtype)
  
-    def _from_backing_data(self, arr: np.ndarray):
-        return type(self)(arr, dtype=self.dtype)
+    def _from_backing_data(self, values: np.ndarray):
+        return type(self)(values, dtype=self._dist_type)
 
     def __array_ufunc__(self, ufunc: np.ufunc, method: str, *inputs, **kwargs):
         result = super().__array_ufunc__(ufunc, method, *inputs, **kwargs)
-        if ufunc.nout > 1:
+        if result and ufunc.nout > 1:
             # multiple return values
-            return (type(self)(x, dtype=self.dtype) for x in result)
+            return (type(self)(x, dtype=self._dist_type) for x in result)
         elif isinstance(result, NumpyExtensionArray):
-            return type(self)(result, dtype=self.dtype)
+            return type(self)(result, dtype=self._dist_type)
         else:
             return result
     
     def __invert__(self):
-        return type(self)(super().__invert__(), dtype=self.dtype)
+        return type(self)(super().__invert__(), dtype=self._dist_type)
     
     def __neg__(self):
-        return type(self)(super().__invert__(), dtype=self.dtype)
+        return type(self)(super().__neg__(), dtype=self._dist_type)
     
     def __pos__(self):
-        return type(self)(super().__pos__(), dtype=self.dtype)
+        return type(self)(super().__pos__(), dtype=self._dist_type)
     
     def __abs__(self):
-        return type(self)(super().__abs__(), dtype=self.dtype)
+        return type(self)(super().__abs__(), dtype=self._dist_type)
 
     def _wrap_ndarray_result(self, result: np.ndarray):
-        result = super()._wrap_ndarray_result(result)
+        res = super()._wrap_ndarray_result(result)
         # if the result is the same type of value, e.g. not the result of a comparison, cast to this type
-        if isinstance(result, NumpyExtensionArray) and result.dtype.numpy_dtype == self.dtype.numpy_dtype:
-            result = type(self)(result, dtype=self.dtype)
-        return result
+        if isinstance(res, NumpyExtensionArray) and res.dtype.numpy_dtype == self.dtype.numpy_dtype:
+            res = type(self)(res, dtype=self._dist_type)
+        return res
 
     # override some operation behavior
     def _cmp_method(self, other, op):
-        if isinstance(other, ScaledArray) and other.dtype.unit != self.dtype.unit:
+        if (isinstance(other, ScaledArray) and self._dist_type and other._dist_type
+            and self._dist_type.unit != other._dist_type.unit):
             raise TypeError('Cannot compare arrays with different units directly')
         return super()._cmp_method(other, op)
     
     def _arith_method(self, other, op):
-        if isinstance(other, ScaledArray):
-            if other.dtype.unit != self.dtype.unit:
+        if isinstance(other, ScaledArray) and self._dist_type and other._dist_type:
+            if other._dist_type.unit != self._dist_type.unit:
                 raise TypeError('Cannot combine arrays with different units directly')
-            res_type = self.dtype._get_common_dtype([self.dtype, other.dtype])
+            res_type = self._dist_type._get_common_dtype([self._dist_type, other._dist_type])
         else:
             res_type = None
         result = super()._arith_method(other, op)
@@ -83,10 +90,11 @@ class ScaledArray(NumpyExtensionArray):
         return result
 
 
-@pd.api.extensions.register_extension_dtype
-class ScaledOffsetDtype(pd.api.extensions.ExtensionDtype):
+@register_extension_dtype
+class ScaledOffsetDtype(ExtensionDtype):
+    # note, we cannot use NumpyEADtype as base because the pandas constructor specifically short-circuits
+    # creating a NumpyExtensionArray if the dtype is NumpyEADtype, instead falling back to normal (non-extension) arrays
     _metadata = ('unit', 'um_per_pixel', 'dtype')
-    _na_value = np.nan
     name = 'ScaledOffset'
 
     def __init__(self, unit: Optional[Literal['pixels', 'um']], um_per_pixel: Optional[float],
@@ -95,20 +103,27 @@ class ScaledOffsetDtype(pd.api.extensions.ExtensionDtype):
         self.dtype: np.dtype = self.sub_dtype.numpy_dtype
         self.unit: Optional[Literal['pixels', 'um']] = unit
         self.um_per_pixel = um_per_pixel
-    
+
     @property
-    def type(self) -> str:
+    def type(self):
         return self.sub_dtype.type
+
+    @property
+    def kind(self) -> str:
+        return self.sub_dtype.kind
 
     @property
     def numpy_dtype(self) -> np.dtype:
         return self.sub_dtype.numpy_dtype
     
     @property
-    def na_value(self) -> float:
-        return self._na_value
+    def na_value(self) -> object:
+        if self.kind in ('f', 'c'):
+            return np.nan
+        else:
+            return no_default
 
-    def construct_array_type(self) -> Type[pd.api.extensions.ExtensionArray]:
+    def construct_array_type(self) -> Type[NumpyExtensionArray]:
         return ScaledArray
     
     def __repr__(self) -> str:
@@ -122,7 +137,16 @@ class ScaledOffsetDtype(pd.api.extensions.ExtensionDtype):
         else:
             return f'{classname}({self.um_per_pixel}, {self.sub_dtype.name})'
     
-    def _get_common_dtype(self, dtypes: Sequence[Union[np.dtype, pd.api.extensions.ExtensionDtype]]):
+    @overload
+    def _get_common_dtype(self, dtypes: Sequence['ScaledOffsetDtype']) -> 'ScaledOffsetDtype':
+        ...
+
+    @overload
+    def _get_common_dtype(
+        self, dtypes: Sequence[Union[np.dtype, ExtensionDtype]]) -> Union[np.dtype, ExtensionDtype, None]:
+        ...
+
+    def _get_common_dtype(self, dtypes: Sequence[Union[np.dtype, ExtensionDtype]]):
         """
         This allows e.g. a row to still have a ScaledOffset dtype if the column types are different
         instances of ScaledOffset. For example if we have a row of um measurements with different resolutions,
@@ -130,29 +154,45 @@ class ScaledOffsetDtype(pd.api.extensions.ExtensionDtype):
         """
         common_unit = self.unit
         common_umpp = self.um_per_pixel
-        dts = set([self.dtype])
+        dts = {self.numpy_dtype}
         all_scaled_offset = True
+        all_numpy = True
 
         for dt in dtypes:
-            if not isinstance(dt, ScaledOffsetDtype):
+            if isinstance(dt, ScaledOffsetDtype):
+                if dt.unit != common_unit:
+                    common_unit = None
+
+                if dt.um_per_pixel != common_umpp:
+                    common_umpp = None
+
+                dts.add(dt.dtype)
+            elif isinstance(dt, NumpyEADtype):
                 all_scaled_offset = False
+                dts.add(dt.numpy_dtype)
+            elif isinstance(dt, np.dtype):
+                all_scaled_offset = False
+                dts.add(dt)
+            else:
+                all_scaled_offset = False
+                all_numpy = False
                 break
-            
-            if dt.unit != common_unit:
-                common_unit = None
-
-            if dt.um_per_pixel != common_umpp:
-                common_umpp = None
-
-            dts.add(dt.dtype)
         
-        if not all_scaled_offset:
-            # fall back to numpy common type
+        common_dt = np.result_type(*dts)
+
+        if all_scaled_offset:
+            return ScaledOffsetDtype(unit=common_unit, um_per_pixel=common_umpp, dtype=common_dt)
+        elif all_numpy:
+            return common_dt
+        else:
+            # fall back to generic ExtensionDtype common type
             dtypes_base = [dt.sub_dtype if isinstance(dt, ScaledOffsetDtype) else dt for dt in dtypes]
             return self.sub_dtype._get_common_dtype(dtypes_base)
-        else:   
-            common_dt = np.result_type(*dts)
-            return ScaledOffsetDtype(unit=common_unit, um_per_pixel=common_umpp, dtype=common_dt)
+            
+
+    def with_numpy_dtype(self, dtype: Union[npt.DTypeLike, NumpyEADtype]) -> 'ScaledOffsetDtype':
+        """Make an equivalent ScaledOffsetDtype, substituting the given underlying numpy dtype"""
+        return ScaledOffsetDtype(unit=self.unit, um_per_pixel=self.um_per_pixel, dtype=dtype)
 
 # for convenience:
 def ScaledPixels(um_per_pixel: Optional[float], dtype: Union[npt.DTypeLike, NumpyEADtype, None] = None):
@@ -184,12 +224,13 @@ class ScaledSeries(pd.Series):
             return None
         return self.dtype.um_per_pixel
 
-    @um_per_pixel.setter
-    def um_per_pixel(self, new: Optional[float]):
+    def to_um_per_pixel(self, um_per_pixel: Optional[float], always_copy=False) -> 'ScaledSeries':
+        """Return a series with a modified um per pixel"""
         if not isinstance(self.dtype, ScaledOffsetDtype):
             raise RuntimeError('Cannot set um_per_pixel on series that is not a ScaledOffset type')
-        self.dtype.um_per_pixel = new
-    
+        new_dtype = ScaledOffsetDtype(unit=self.dtype.unit, um_per_pixel=um_per_pixel, dtype=self.dtype.sub_dtype) 
+        return type(self)(self.to_numpy(), dtype=new_dtype, copy=always_copy)
+
     def to_unit(self, unit: Literal['pixels', 'um'], always_copy=False) -> 'ScaledSeries':
         """Return a series that is converted to the given unit, copying if requested"""
         if not isinstance(self.dtype, ScaledOffsetDtype):
@@ -228,10 +269,8 @@ class ScaledDataFrame(pd.DataFrame):
     @property
     def _constructor(self):
         return ScaledDataFrame
-    
-    @property
-    def _constructor_sliced(self):
-        return ScaledSeries
+
+    _constructor_sliced = ScaledSeries
     
     @property
     def um_per_pixel(self) -> dict[str, Optional[float]]:
@@ -257,14 +296,21 @@ class ScaledDataFrame(pd.DataFrame):
         for ind in self.index:
             yield ind, self.loc[[ind]]
 
-    def to_numpy(self, dtype: Optional[npt.DTypeLike] = None, copy=False, na_value=ScaledOffsetDtype._na_value) -> np.ndarray:
+    def to_numpy(self, dtype: Optional[npt.DTypeLike] = None, copy=False, na_value=no_default) -> np.ndarray:
         # set a default dtype for converting to array to get around https://github.com/pandas-dev/pandas/issues/22791
         if dtype is None and self.shape[1] > 0:
+            common_dtype = None
             for col_dtype in self.dtypes:
                 if isinstance(col_dtype, ScaledOffsetDtype):
                     common_dtype = col_dtype._get_common_dtype(list(self.dtypes))
-                    dtype = common_dtype.numpy_dtype
+                    if hasattr(common_dtype, 'numpy_dtype'):
+                        dtype = common_dtype.numpy_dtype
                     break
+
+            if isinstance(common_dtype, ExtensionDtype) and na_value is no_default:
+                # use default NA value of the dtype we landed on
+                na_value = common_dtype.na_value
+
         return super().to_numpy(dtype=dtype, copy=copy, na_value=na_value)
     
     def to_unit(self, unit: Literal['pixels', 'um'], always_copy=False) -> 'ScaledDataFrame':
@@ -305,7 +351,8 @@ class ScaledDataFrame(pd.DataFrame):
         
         # OK we are safe to just compute the distance
         dist = np.linalg.norm(df.to_numpy(), axis=1)
-        return ScaledSeries(data=dist, index=df.index, dtype=common_dtype, name=f'distance ({unit})', copy=False)
+        dist_dtype = common_dtype.with_numpy_dtype(dist.dtype)
+        return ScaledSeries(data=dist, index=df.index, dtype=dist_dtype, name=f'distance ({unit})', copy=False)
 
 
 # convenience functions to make dataframes with scaling info
@@ -320,8 +367,7 @@ def make_scaled_df(
         if dim_names is not None:
             raise TypeError('dim_names not expected for mapping or dataframe types')
         if isinstance(data, Mapping):
-            data = data
-            dim_names = [str(k) for k in data.keys()]
+            dim_names = [str(k) for k in data]
             columns = (np.asarray(v) for v in data.values())
         else:
             dim_names = list(data.columns)
@@ -335,7 +381,7 @@ def make_scaled_df(
         if dim_names is None:
             # try to grab variables from pixel_size
             if isinstance(pixel_size, Mapping) and len(pixel_size) == array.shape[1]:
-                dim_names = [str(k) for k in pixel_size.keys()]
+                dim_names = [str(k) for k in pixel_size]
             elif isinstance(pixel_size, pd.Series) and len(pixel_size) == array.shape[1]:
                 dim_names = list(pixel_size.index)
             else:

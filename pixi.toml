@@ -48,8 +48,6 @@ platforms = [
 c_compiler = ["vs2019"]
 cxx_compiler = ["vs2019"]
 
-[activation.env]
-QT_API = "pyside6"  # specify for qtpy
 
 # Uncomment and modify if you want your caiman_data folder to be somewhere other than your home directory (CAIMAN_DATA)
 # or to set the root data path using an environment variable (CMCODE_ROOT_DATA_DIR).

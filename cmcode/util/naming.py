@@ -1,5 +1,6 @@
+from collections.abc import Sequence
 import re
-from typing import Optional, Sequence, Union, Iterable
+from typing import Optional, Union
 
 import numpy as np
 
@@ -11,7 +12,7 @@ def make_sess_name(sess_id: Union[int, np.integer], tag: Optional[str], undersco
     return sess_str + tag_str
 
 def make_sess_names(
-    sess_ids: Iterable[Union[str, int, np.integer]], tags: Optional[Sequence[Optional[str]]] = None,
+    sess_ids: Sequence[Union[str, int, np.integer]], tags: Optional[Sequence[Optional[str]]] = None,
     underscore=True, zero_padded=False) -> list[str]:
 
     if tags is None:
@@ -31,7 +32,7 @@ def make_sess_names(
 def split_sess_name(sess_name: str) -> tuple[int, Optional[str]]:
     """Split a sessions name (whether or not it contains an underscore)"""
     # regex matches the sess_id and optionally a tag (which must not start with a digit or underscore)
-    match = re.match(r'(\d+)_?([^\d_].*)?', sess_name)
+    match = re.fullmatch(r'(\d+)_?([^\d_].*)?', sess_name)
     if match is None:
         raise ValueError(f'{sess_name} is not a a valid session name')
     return int(match[1]), match[2]
