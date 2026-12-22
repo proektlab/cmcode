@@ -1703,13 +1703,13 @@ class SessionAnalysis:
         if est.sigma_used > smooth_sigma:
             raise RuntimeError(f'Merging cannot be redone with a lower sigma (previously: {est.sigma_used})')
 
-        rois_to_merge, tot_corrs = self.get_ROIs_to_merge_crossplane(
+        rois_to_merge, _ = self.get_ROIs_to_merge_crossplane(
             thr=thr, dilation=dilation, include_within_planes=include_within_planes, smooth_sigma=smooth_sigma)
 
         n_merged = len(rois_to_merge)
         if n_merged > 0:
             # now merge the original components using manual_merge
-            est.manual_merge(rois_to_merge, params=self.cnmf_fit.params, dff_params=self.params.dff, tot_corrs=tot_corrs)
+            est.manual_merge(rois_to_merge, params=self.cnmf_fit.params, dff_params=self.params.dff)
 
         # record what operations were done
         est.crossplane_merge_thr_used = thr

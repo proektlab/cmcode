@@ -63,6 +63,8 @@ def my_plot_contours(est: cnmf.Estimates, img=None, idx=None, thr_method='max',
         assert isinstance(ax, Axes)
     else:
         plt.sca(ax)
+        fig = ax.get_figure(root=True)
+        assert fig is not None
 
     if params is not None:
         fig.suptitle(
@@ -178,10 +180,10 @@ def my_vis_plot_contours(A, Cn, thr=None, thr_method='max', maxthr=0.2, nrgthr=0
     if inds_for_numbers is None:
         inds_for_numbers = range(max_number)
 
-    for num, c in zip(inds_for_numbers, coordinates):
+    for i, c in enumerate(coordinates):
         ax.plot(*c['coordinates'].T, c=colors, **contour_args or {})
-        if display_numbers:
-            ax.text(c['CoM'][1], c['CoM'][0], str(num), color=colors, clip_on=True, **number_args or {})
+        if display_numbers and i < len(inds_for_numbers):
+            ax.text(c['CoM'][1], c['CoM'][0], str(inds_for_numbers[i]), color=colors, clip_on=True, **number_args or {})
 
     return coordinates
 
@@ -208,13 +210,13 @@ def my_get_contours(A, dims, thr: Optional[float] = None, thr_method: Optional[s
         flipped = True
 
     for c in coordinates:
-        if c['coordinates'].size == 0 or all(np.all(np.isnan(coords)) for coords in c['coordinates']):
+        if len(c['coordinates']) == 0 or all(np.all(np.isnan(coords)) for coords in c['coordinates']):
             # empty contour
             c['coordinates'] = np.array([])
             c['CoM'] = np.array([np.nan, np.nan])
             c['bbox'] = [np.nan] * 4
             if is3D:
-                c['coordinates_3d'] = [np.array([]) for _ in dims[2]]
+                c['coordinates_3d'] = [np.array([]) for _ in range(dims[2])]
             continue
 
         if is3D:
@@ -456,9 +458,8 @@ def compute_snr_gamma(C: onp.Array2D, YrA: onp.Array2D, use_loggamma=True,
         for out, res in zip(logsf, map_fn(logsf_fn, args)):
             out[:] = res
     
-    # find most improbable sequence of N events using moving sum
-    logsf_cum = np.cumsum(logsf, 1)
-    logsf_seq = logsf_cum[:, N:] - logsf_cum[:, :-N]
+    # find most improbable sequence of N events using moving sum (note size is (width, height))
+    logsf_seq = cv2.boxFilter(logsf, ddepth=-1, ksize=(N, 1), normalize=False, borderType=cv2.BORDER_CONSTANT)
 
     # select the minimum value of log-probability for each trace
     fitness = np.nanmin(logsf_seq, 1)
@@ -559,12 +560,12 @@ def distance_masks_per_plane(
 
         # compute the Euclidean distances all at once first so we know which pairs to test
         dists = cdist(cmgt_comp, cmtest_comp)
-        dist_below_threshold: onp.Array2D[np.bool_] = dists < max_dist
+        dist_above_threshold: onp.Array2D[np.bool_] = dists > max_dist
 
         if include_distance_in_cost:
-            D[~dist_below_threshold] = dists[~dist_below_threshold] / max_dist
+            D[dist_above_threshold] = dists[dist_above_threshold] / max_dist
 
-        for i, test_comp_mask in enumerate(dist_below_threshold):
+        for i, test_comp_mask in enumerate(~dist_above_threshold):
             # for each component of gt, compare only to test components that are near enough
             if ~np.any(test_comp_mask):
                 continue
@@ -677,7 +678,7 @@ def get_ROIs_to_merge_w_dilation(
         if ensure_all_pairwise_corr and n_rois > 2:
             # use KAP to find fully connected cliques
             # set corrs below threshold to -inf
-            corrs_flattened[corrs_flattened < thr] = -np.inf
+            corrs_flattened[corrs_flattened <= thr] = -np.inf
             res = k_assignment(list(corrs_flattened), maximize=True, threshold=-1)
             for clique, tot_corr in zip(res.cliques, res.costs):
                 tot_corrs.append(tot_corr)

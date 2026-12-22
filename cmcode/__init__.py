@@ -26,6 +26,9 @@ else:
         'computing_environment should be an instance of ComputingEnvironment'
     computing_environment.apply()
 
+def _filter_mc_logs(record: logging.LogRecord):
+    return not (record.funcName == 'tile_and_correct' and record.getMessage() in ['Extracting patches', 'extracting shifts for each patch'])
+
 def setup_logging(log_level: Union[int, str], force: bool = True):
     """
     Enable basic logging to console
@@ -41,12 +44,9 @@ def setup_logging(log_level: Union[int, str], force: bool = True):
         level=log_level, style="{")
     
     # add specific filter for noisy motion correction log messages
-    def filter_mc_logs(record: logging.LogRecord):
-        return not (record.funcName == 'tile_and_correct' and record.getMessage() in ['Extracting patches', 'extracting shifts for each patch'])
-
     caiman_logger = logging.getLogger('caiman')
     caiman_logger.setLevel(log_level)
-    caiman_logger.addFilter(filter_mc_logs)
+    caiman_logger.addFilter(_filter_mc_logs)
     
     # override asyncssh logging level - maybe todo do this more idiomatically
     ssh_logger = logging.getLogger('asyncssh')

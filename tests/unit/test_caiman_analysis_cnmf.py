@@ -392,8 +392,8 @@ class FakeEstimates(SimpleNamespace):
         self.calls.append(('denoised', dff_params))
         self.F_dff_denoised = 'denoised'
 
-    def manual_merge(self, groups, params, dff_params, tot_corrs):
-        self.calls.append(('merge', groups, params, dff_params, tot_corrs))
+    def manual_merge(self, groups, params, dff_params):
+        self.calls.append(('merge', groups, params, dff_params))
 
 
 def set_fit(sess: cma.SessionAnalysis, est: FakeEstimates, **fit_fields) -> Any:

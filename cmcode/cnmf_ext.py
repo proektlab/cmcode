@@ -327,9 +327,15 @@ class EstimatesExt(cnmf.Estimates):
 
 
     def manual_merge(
-        self, components: Sequence[onp.Array1D[np.integer]], params: CNMFParams, dff_params=cmp.DffParams(),
-        tot_corrs: Optional[onp.Array1D[np.floating]] = None):
-        """Merge a given list of components. Extend base Estimates.manual_merge for added fields."""
+        self, components: Sequence[onp.Array1D[np.integer]], params: CNMFParams, dff_params=cmp.DffParams()) -> np.ndarray:
+        """
+        Merge a given list of components. Extend base Estimates.manual_merge for added fields.
+        Returns:
+            index_map: np.ndarray
+                int vector of length equal to the original number of components, mapping
+                each index to the index of the component it was moved to or merged into,
+                or -1 if the component was removed due to being empty.
+        """
         if self.A is None:
             raise RuntimeError('CNMF not run')
             
@@ -371,6 +377,8 @@ class EstimatesExt(cnmf.Estimates):
         # for rejected, remove both -1 (dropped components) and new components
         rej_new = index_map[self.rejected_list]
         self.rejected_list = np.setdiff1d(rej_new, new_comps.tolist() + [-1])
+
+        return index_map
 
 
     def calc_df_over_f(
@@ -455,7 +463,7 @@ class CNMFExt(cnmf.CNMF):
         cnmf_obj = copy(self)
         cnmf_obj.estimates = self.estimates_base
         del cnmf_obj.estimates_base
-        return cnmf_obj
+        return super(type(self), cnmf_obj)  # type: ignore
     
     @classmethod
     def create_fit(cls, images, indices=(slice(None), slice(None)), **construct_args) -> 'CNMFExt':
@@ -496,8 +504,9 @@ class CNMFExt(cnmf.CNMF):
         if safe and os.path.exists(filename):
             # save to temp file and then move
             save_dir, file_tail = os.path.split(filename)
-            with NamedTemporaryFile(dir=save_dir, delete=False) as tempf:
-                try:
+            tempf = None
+            try:
+                with NamedTemporaryFile(dir=save_dir, delete=False) as tempf:
                     cnmf.save_dict_to_hdf5(obj_dict, tempf)  # type: ignore
                     try:
                         if sys.platform == 'win32':
@@ -510,8 +519,12 @@ class CNMFExt(cnmf.CNMF):
                         os.remove(file_to_remove)
                     except FileNotFoundError:
                         pass
-                    os.rename(tempf.name, filename)  # should work b/c on same filesystem
-                except Exception as e:
+
+                os.rename(tempf.name, filename)  # should work b/c on same filesystem
+            except Exception as e:
+                if tempf is None:
+                    raise
+                else:
                     raise RuntimeError('Saving failed; may exist as temp file at ' + tempf.name) from e
         else:
             cnmf.save_dict_to_hdf5(obj_dict, filename)
@@ -520,11 +533,14 @@ class CNMFExt(cnmf.CNMF):
 def load_CNMFExt(filename: Union[Path, str], dview=None, quiet=True) -> CNMFExt:
     logger = logging.getLogger('caiman')
     old_level = logger.level
-    if quiet:
-        logger.setLevel(max(old_level, logging.WARNING))
-    cnmf_obj_ext = _load_CNMFExt(str(filename))
-    if quiet:
-        logger.setLevel(old_level)
+    
+    try:
+        if quiet:
+            logger.setLevel(max(old_level, logging.WARNING))
+        cnmf_obj_ext = _load_CNMFExt(str(filename))
+    finally:
+        if quiet:
+            logger.setLevel(old_level)
 
     if dview is not None:
         cnmf_obj_ext.dview = dview
@@ -546,7 +562,7 @@ def _load_CNMFExt(filename: str) -> CNMFExt:
         except FileNotFoundError:
             pass
         else:
-            cnmf_obj_ext.estimates.crossplane_merge_thr_used = saved_params.cnmf_extra.crossplane_merge_thr
+            cnmf_obj_ext.estimates.crossplane_merge_thr_used = saved_params.cnmf_post.crossplane_merge_thr
 
     return cnmf_obj_ext
 
