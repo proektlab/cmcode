@@ -6,6 +6,7 @@ import sys
 import time
 from typing import Optional, Union, cast, Literal, Any
 from collections.abc import Callable, Sequence, Mapping
+from copy import deepcopy
 
 from bokeh.document import Document
 from bokeh.layouts import column
@@ -299,8 +300,9 @@ def get_coms_of_disconnected_coords(coords: np.ndarray, dist_thresh=0.) -> list[
     If dist_thresh > 0, only includes a COM if it is at least that distance (in pixels) from
     all other COMs.
     """
-    nan_entries = np.flatnonzero(np.any(np.isnan(coords), axis=1))
-    connected_comps = np.split(coords, nan_entries, axis=0)
+    nonnan_rows = np.flatnonzero(~np.any(np.isnan(coords), axis=1))
+    split_inds = nonnan_rows[1:][nonnan_rows[1:] - nonnan_rows[:-1] != 1]  # inds past component boundary
+    connected_comps = np.split(coords, split_inds, axis=0)
     coms: list[np.ndarray] = []
     
     for comp in connected_comps:
@@ -323,13 +325,25 @@ def my_set_limits(self: EvalController, cnmf_obj: CNMF):
             for ui_element in ["slider", "spinbox"]:
                 self._widgets[metric][ui_element].disabled = True
         else:
+            min_val = metric_array.min()
+            max_val = metric_array.max()
+
             for ui_element in ["slider", "spinbox"]:
-                self._widgets[metric][ui_element].disabled = False
+                widget = self._widgets[metric][ui_element]
+                widget.disabled = False
                 # allow 100 steps
-                self._widgets[metric][ui_element].step = np.ptp(metric_array) / 100
-                self._widgets[metric][ui_element].min = metric_array.min()
-                self._widgets[metric][ui_element].max = metric_array.max()
-                self._widgets[metric][ui_element].value = cnmf_obj.params.get_group("quality")[metric]
+                widget.step = np.ptp(metric_array) / 100
+
+                # set order depending on current min and max
+                if min_val <= widget.max:
+                    widget.min = min_val
+                    widget.max = max_val
+                else:
+                    assert max_val >= widget.min, 'should be guaranteed: max_val >= min_val > widget.max >= widget.min'
+                    widget.max = max_val
+                    widget.min = min_val
+
+                widget.value = cnmf_obj.params.get_group("quality")[metric]
 
     if len(cnmf_obj.estimates.cnn_preds) == 0:  # type: ignore
         # cnn_preds is not present, force use_cnn = False, disable the UI
@@ -514,7 +528,7 @@ class CNMFVizWideContainer(CNMFVizContainer):
         if image_widget_kwargs is None:
             image_widget_kwargs = {}
         else:
-            image_widget_kwargs = dict(image_widget_kwargs)  # avoid modifying caller's dict
+            image_widget_kwargs = deepcopy(image_widget_kwargs)  # avoid modifying caller's dict
 
         if 'grid_shape' not in image_widget_kwargs:  # still allow overriding
             image_widget_kwargs['grid_shape'] = (n_images, 1)
@@ -1412,7 +1426,11 @@ def make_els_shift_quiver_plot(mc_result: 'mcorr.MCResult', scale=20, mean=False
             kdims=['xpatch', 'ypatch'], vdims=['shift_angle', 'shift_mag'],
             group='Piecewise shifts').opts(rescale_lengths=False, magnitude=hv.dim('shift_mag').norm() * scale,
                 invert_yaxis=True, data_aspect=1, responsive=True, tools=preferred_bokeh_tools)
-        return holomap_over_planes.layout('plane').opts(sizing_mode='stretch_width')
+
+        # if we have just 1 plane, the plane dimension will have disappeared and we don't need to layout
+        if holomap_over_planes.get_dimension('plane') is not None:
+            return holomap_over_planes.layout('plane').opts(sizing_mode='stretch_width')
+        return holomap_over_planes
 
     if mean:
         return make_quiver_plot(shifts_els_mag_and_angle)
